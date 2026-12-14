@@ -20,11 +20,37 @@ SQL warehouse via statement execution API.
 | `DATABRICKS_CLIENT_ID` | `2ed809ab-d78f-4f86-9765-c0e0577d3f28` | Service principal dell'app `app-4ldekw financial-app` (M2M) |
 | `DATABRICKS_CLIENT_SECRET` | `<secret OAuth M2M>` | Vedi punto 2 — mai nel repo, solo env/secret manager |
 | `BOLLETTE_WAREHOUSE_ID` | `016183e324fb1289` | Serverless Starter Warehouse (evita la list-warehouse all'avvio) |
-| `BOLLETTE_CATALOG` | `workspace` | Catalog del cliente (default) |
-| `APP_USERNAME` / `APP_PASSWORD` | credenziali a scelta | **Obbligatorie fuori da Databricks Apps**: senza il login OAuth della piattaforma l'app sarebbe pubblica (Basic auth su tutte le rotte, statici inclusi) |
+| `BOLLETTE_CONFIG_SCHEMA` | `workspace.config` | Schema con le tabelle multi-cliente (clienti, clienti_utenti, abbonamenti, fonti_cliente): è da qui che `_ctx_cliente` risolve il `uc_catalog` del cliente e i nomi delle tabelle cur a ogni richiesta |
+| `BOLLETTE_STAGING_SCHEMA` | `workspace.staging` | Schema di staging: revisioni_documenti, pagamenti_documenti, volume uploads |
+| `BOLLETTE_CATALOG` | *(opzionale)* | Solo default del bootstrap e modalità `local` (DuckDB): in modalità `databricks` il catalog dati reale è per cliente, risolto da `_ctx_cliente` (main.py) — non impostarlo |
+| `APP_USER_AUTH` | `table` | Login per-utente: credenziali verificate su `workspace.config.clienti_utenti.password_hash` (hash PBKDF2). L'identità autenticata decide il cliente: ogni utente vede solo i dati del proprio cliente. Da usare SENZA o accanto a `APP_USERNAME`/`APP_PASSWORD` (account ops) |
+| `APP_USERNAME` / `APP_PASSWORD` | credenziali a scelta | Account ops condiviso (Basic auth su tutte le rotte, statici inclusi). Fuori da Databricks Apps serve almeno questo OPPURE `APP_USER_AUTH=table` con password impostate: altrimenti l'app è pubblica. Con più clienti attivi l'account ops riceve 403 (identità anonima) |
 
 Alternativa al M2M: `DATABRICKS_TOKEN` (PAT) — funziona ma è legato a un utente;
 il service principal è preferibile.
+
+### 1b. Login per-utente (ogni utente vede solo il proprio cliente)
+
+Con `APP_USER_AUTH=table` il login non è più un account condiviso: ogni
+utente ha le sue credenziali in `workspace.config.clienti_utenti.password_hash`
+(hash PBKDF2, nessuna password in chiaro). L'identità autenticata è quella che
+l'app risolve in cliente (`uc_catalog` + tabelle cur) tramite le tabelle di
+config (`clienti`, `clienti_utenti`, `abbonamenti`, `fonti_cliente`): ogni
+utente vede solo i dati del proprio cliente. In questa modalità gli header
+`X-Forwarded-*` inviati dal client sono ignorati (fuori dalla piattaforma sono
+spoofabili). Su Databricks Apps nulla cambia (OAuth della piattaforma).
+
+Impostare le password (per ogni nuovo utente e a ogni rotazione):
+
+```sh
+python scripts/set_utente_password.py <identita>     # prompt interattivo
+UTENTE_PASSWORD='...' python scripts/set_utente_password.py <identita>
+```
+
+Per accedere un utente serve: riga in `clienti_utenti` (identità → cliente),
+cliente attivo, abbonamento attivo e password impostata. Revoca dell'accesso
+esterno: `password_hash = NULL` (vale nell'app entro 5 minuti, cache identità
+/login).
 
 ### 2. Secret OAuth M2M del service principal (una tantum)
 
@@ -60,7 +86,9 @@ docker run -d -p 8000:8000 \
   -e DATABRICKS_CLIENT_ID=2ed809ab-d78f-4f86-9765-c0e0577d3f28 \
   -e DATABRICKS_CLIENT_SECRET=<secret> \
   -e BOLLETTE_WAREHOUSE_ID=016183e324fb1289 \
-  -e BOLLETTE_CATALOG=workspace \
+  -e BOLLETTE_CONFIG_SCHEMA=workspace.config \
+  -e BOLLETTE_STAGING_SCHEMA=workspace.staging \
+  -e APP_USER_AUTH=table \
   -e APP_USERNAME=admin -e APP_PASSWORD=<password> \
   financial-app
 ```

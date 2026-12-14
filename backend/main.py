@@ -11,6 +11,7 @@ app_diagnostics.install_diagnostics()
 # --- end diagnostics bootstrap ---
 
 import base64
+import hashlib
 import hmac
 import json
 import logging
@@ -53,16 +54,146 @@ app = FastAPI(title="Dashboard Finanze: Bollette Luce, Gas, Acqua, TARI, Condomi
 # (2124 righe) e domina i tempi di rete di refresh e cambio pagina.
 app.add_middleware(GZipMiddleware, minimum_size=1024)
 
-# --- Autenticazione HTTP Basic opzionale (per hosting esterno) ---
-# Su Databricks Apps l'autenticazione è già gestita dalla piattaforma: se le
-# variabili non sono impostate (default) il middleware non fa nulla. Su altri
-# hosting imposta APP_USERNAME e APP_PASSWORD per proteggere l'intera app.
+# --- Autenticazione HTTP: piattaforma (default) o utenti da tabella ---
+# Su Databricks Apps l'autenticazione è già gestita dalla piattaforma (OAuth):
+# se le variabili non sono impostate (default) il middleware non fa nulla e
+# l'identità arriva dagli header X-Forwarded-* iniettati SOLO dalla piattaforma.
+# Su hosting esterno due meccanismi:
+#   - APP_USERNAME/APP_PASSWORD: account condiviso (ops) su tutta l'app;
+#   - APP_USER_AUTH=table: ogni utente ha le sue credenziali in
+#     {CONFIG_SCHEMA}.clienti_utenti (colonna password_hash, PBKDF2). Il login
+#     decide anche il cliente: l'identità autenticata è quella che _ctx_cliente
+#     risolve in cliente → uc_catalog → tabelle, quindi ogni utente vede solo i
+#     dati del proprio cliente. In questa modalità gli header X-Forwarded-*
+#     inviati dal client NON sono fidati (spoofabili fuori dalla piattaforma:
+#     chiunque potrebbe fingersi un altro utente) e vengono ignorati.
 APP_USERNAME = os.environ.get("APP_USERNAME")
 APP_PASSWORD = os.environ.get("APP_PASSWORD")
+APP_USER_AUTH = os.environ.get("APP_USER_AUTH", "").strip().lower() == "table"
+
+# Hash delle password: pbkdf2_sha256$<iterazioni>$<salt hex>$<digest hex>
+# (formato condiviso con scripts/set_utente_password.py)
+_PBKDF2_ITERATIONS = 390_000
+# Cache identità→hash (5 min): evita una query al warehouse a ogni richiesta;
+# la revoca/rotazione di una password vale al più 5 minuti dopo la modifica.
+_USER_CACHE_TTL = 300
+_user_cache: dict[str, Any] = {"ts": 0.0, "users": {}}
+# Cache dei login riusciti (5 min): il verify PBKDF2 costa ~100ms di CPU e il
+# browser reinvia le credenziali Basic a ogni richiesta (anche i file statici).
+_auth_cache: dict[tuple[str, str], float] = {}
+
+
+def _hash_password(password: str) -> str:
+    """Genera l'hash PBKDF2 da salvare in clienti_utenti.password_hash."""
+    salt = os.urandom(16)
+    digest = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt, _PBKDF2_ITERATIONS
+    ).hex()
+    return f"pbkdf2_sha256${_PBKDF2_ITERATIONS}${salt.hex()}${digest}"
+
+
+def _verify_password(password: str, stored: str | None) -> bool:
+    """Verifica una password contro l'hash PBKDF2 salvato (tempo costante)."""
+    if not stored:
+        return False
+    try:
+        algo, iterations, salt, digest = stored.split("$", 3)
+        if algo != "pbkdf2_sha256":
+            return False
+        calc = hashlib.pbkdf2_hmac(
+            "sha256", password.encode("utf-8"), bytes.fromhex(salt), int(iterations)
+        ).hex()
+        return hmac.compare_digest(calc, digest)
+    except Exception:
+        return False
+
+
+def _utenti_auth() -> dict[str, str]:
+    """identità (lowercase) → password_hash da {CONFIG_SCHEMA}.clienti_utenti.
+
+    Fail-closed: se la tabella non è leggibile si usa l'ultima cache valida
+    (o nessun utente), mai un accesso senza verifica.
+    """
+    now = time.time()
+    if now - _user_cache["ts"] > _USER_CACHE_TTL:
+        try:
+            rows = run_query(
+                f"SELECT identita, password_hash FROM {CONFIG_SCHEMA}.clienti_utenti "
+                f"WHERE password_hash IS NOT NULL"
+            )
+            _user_cache["users"] = {
+                r["identita"].strip().lower(): r["password_hash"] for r in rows
+            }
+        except Exception:
+            # Tabella non leggibile (bootstrap fail-closed): resta l'ultima cache
+            logger.exception("lettura clienti_utenti per l'auth fallita (fail-closed)")
+        _user_cache["ts"] = now
+    return _user_cache["users"]
+
+
+def _check_user_credentials(username: str, password: str) -> bool:
+    """Verifica Basic per-utente con cache dei login riusciti (5 min)."""
+    user = username.strip().lower()
+    key = (user, hashlib.sha256(password.encode("utf-8")).hexdigest())
+    now = time.time()
+    hit = _auth_cache.get(key)
+    if hit is not None and now - hit < _USER_CACHE_TTL:
+        return True
+    if _verify_password(password, _utenti_auth().get(user)):
+        _auth_cache[key] = now
+        if len(_auth_cache) > 512:  # rasatura: tiene solo login recenti
+            cutoff = now - _USER_CACHE_TTL
+            for k in [k for k, t in _auth_cache.items() if t < cutoff]:
+                _auth_cache.pop(k, None)
+        return True
+    return False
 
 
 @app.middleware("http")
 async def optional_basic_auth(request: Request, call_next):
+    if APP_USER_AUTH:
+        # Modalità per-utente (hosting esterno): credenziali Basic obbligatorie
+        # su OGNI richiesta (statici inclusi) e identità SOLO dal login. Gli
+        # header X-Forwarded-* del client sono rifiutati: fuori dalla
+        # piattaforma chiunque può fingersi un altro utente.
+        forwarded = (b"x-forwarded-preferred-username", b"x-forwarded-email")
+        request.scope["headers"] = [
+            (k, v)
+            for k, v in request.scope.get("headers", [])
+            if k.lower() not in forwarded
+        ]
+        header = request.headers.get("authorization", "")
+        scheme, _, param = header.partition(" ")
+        identity: str | None = None
+        ok = False
+        if scheme.lower() == "basic" and param:
+            try:
+                decoded = base64.b64decode(param).decode("utf-8")
+                username, _, password = decoded.partition(":")
+            except Exception:
+                username = password = ""
+            if (
+                APP_USERNAME
+                and APP_PASSWORD
+                and hmac.compare_digest(username, APP_USERNAME)
+                and hmac.compare_digest(password, APP_PASSWORD)
+            ):
+                ok = True  # account ops condiviso: identità anonima (bootstrap)
+            elif username and _check_user_credentials(username, password):
+                ok = True
+                identity = username.strip().lower()
+        if not ok:
+            return Response(
+                status_code=401,
+                headers={"WWW-Authenticate": 'Basic realm="financial-app"'},
+            )
+        if identity:
+            # Identità autenticata: la inietta come header interno (fidato) per
+            # _request_user → _ctx_cliente → cliente/catalog/tabelle del cliente.
+            request.scope["headers"] = request.scope["headers"] + [
+                (b"x-forwarded-preferred-username", identity.encode("utf-8"))
+            ]
+        return await call_next(request)
     if APP_USERNAME and APP_PASSWORD:
         header = request.headers.get("authorization", "")
         scheme, _, param = header.partition(" ")
