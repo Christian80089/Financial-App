@@ -52,6 +52,18 @@ cliente attivo, abbonamento attivo e password impostata. Revoca dell'accesso
 esterno: `password_hash = NULL` (vale nell'app entro 5 minuti, cache identità
 /login).
 
+**Pagina di login** (14/12/2026): al posto del popup Basic c'è una pagina web
+servita dall'app. Navigazione senza sessione → redirect a `/login`; `POST
+/api/login` verifica le credenziali e emette un cookie di sessione firmato
+(HMAC, HttpOnly, SameSite=Lax, TTL 7 giorni, `Secure` su HTTPS). Il token è
+vincolato all'hash della password: ruotare o revocare una password invalida
+anche le sessioni già emesse. Le chiamate API senza sessione ricevono 401
+JSON (nessun header `WWW-Authenticate`, quindi niente popup); le credenziali
+Basic restano supportate per curl/client API. `POST /api/logout` revoca la
+sessione. `APP_SESSION_SECRET` (facoltativo): firmando i cookie con un
+segreto stabile i login sopravvivono ai riavvii del container; senza, il
+segreto è casuale per processo e ogni riavvio slogga tutti.
+
 ### 2. Secret OAuth M2M del service principal (una tantum)
 
 Il service principal `app-4ldekw financial-app` ha già i permessi necessari

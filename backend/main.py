@@ -16,6 +16,7 @@ import hmac
 import json
 import logging
 import os
+import secrets
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -25,7 +26,13 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    RedirectResponse,
+    Response,
+)
 
 # Livello di accesso dati: backend Databricks (default) o locale su DuckDB,
 # selezionato dalla variabile d'ambiente DATA_BACKEND (vedi backend/datasource.py).
@@ -149,44 +156,119 @@ def _check_user_credentials(username: str, password: str) -> bool:
     return False
 
 
+# --- Sessioni (pagina di login, modalità APP_USER_AUTH=table) ---
+# Cookie firmato HMAC: payload base64url + firma. Il token è vincolato
+# all'hash della password (fingerprint): ruotare o revocare la password
+# invalida anche le sessioni già emesse. TTL 7 giorni.
+_SESSION_COOKIE = "app_session"
+_SESSION_TTL = 7 * 24 * 3600
+# Segreto di firma: da env (stabile, sopravvive ai riavvii) o casuale per
+# processo (i login si perdono a ogni riavvio del container).
+_SESSION_SECRET = os.environ.get("APP_SESSION_SECRET") or secrets.token_hex(32)
+
+
+def _hash_fingerprint(stored: str) -> str:
+    """Fingerprint breve dell'hash salvato (lega la sessione alla password)."""
+    return hashlib.sha256(stored.encode("utf-8")).hexdigest()[:8]
+
+
+def _session_token(user: str, fingerprint: str) -> str:
+    """Token di sessione firmato: base64url(payload).hmac."""
+    payload = json.dumps(
+        {"u": user, "h": fingerprint, "t": int(time.time())},
+        separators=(",", ":"),
+    )
+    body = base64.urlsafe_b64encode(payload.encode("utf-8")).decode("ascii")
+    sig = hmac.new(
+        _SESSION_SECRET.encode("utf-8"), body.encode("ascii"), hashlib.sha256
+    ).hexdigest()
+    return f"{body}.{sig}"
+
+
+def _session_identity(request: Request) -> str | None:
+    """Cookie di sessione → identità, se firma valida, non scaduto e con
+    fingerprint ancora corrispondente alla password salvata."""
+    token = request.cookies.get(_SESSION_COOKIE)
+    if not token:
+        return None
+    try:
+        body, sig = token.split(".", 1)
+        calc = hmac.new(
+            _SESSION_SECRET.encode("utf-8"), body.encode("ascii"), hashlib.sha256
+        ).hexdigest()
+        if not hmac.compare_digest(calc, sig):
+            return None
+        payload = json.loads(base64.urlsafe_b64decode(body.encode("ascii")))
+        user = str(payload.get("u", "")).strip().lower()
+        fp = str(payload.get("h", ""))
+        ts = int(payload.get("t", 0))
+        if not user or time.time() - ts > _SESSION_TTL:
+            return None
+        if fp == "admin":
+            # Sessione dell'account ops: valida solo se l'account esiste ancora
+            return user if (APP_USERNAME and user == APP_USERNAME.strip().lower()) else None
+        stored = _utenti_auth().get(user)
+        if not stored or _hash_fingerprint(stored) != fp:
+            return None  # password ruotata/revocata: sessione invalidata
+        return user
+    except Exception:
+        return None
+
+
 @app.middleware("http")
 async def optional_basic_auth(request: Request, call_next):
     if APP_USER_AUTH:
-        # Modalità per-utente (hosting esterno): credenziali Basic obbligatorie
-        # su OGNI richiesta (statici inclusi) e identità SOLO dal login. Gli
-        # header X-Forwarded-* del client sono rifiutati: fuori dalla
-        # piattaforma chiunque può fingersi un altro utente.
+        # Modalità per-utente (hosting esterno): identità SOLO dal login —
+        # sessione (cookie firmato emesso da /api/login) oppure credenziali
+        # Basic (per client API/curl). Gli header X-Forwarded-* del client sono
+        # rifiutati: fuori dalla piattaforma chiunque può fingersi un altro
+        # utente. Senza login: pagina /login per il browser, 401 JSON per le
+        # API (nessun WWW-Authenticate, così il browser non apre il popup).
+        if request.url.path in ("/login", "/api/login", "/api/logout"):
+            return await call_next(request)
         forwarded = (b"x-forwarded-preferred-username", b"x-forwarded-email")
         request.scope["headers"] = [
             (k, v)
             for k, v in request.scope.get("headers", [])
             if k.lower() not in forwarded
         ]
-        header = request.headers.get("authorization", "")
-        scheme, _, param = header.partition(" ")
-        identity: str | None = None
-        ok = False
-        if scheme.lower() == "basic" and param:
-            try:
-                decoded = base64.b64decode(param).decode("utf-8")
-                username, _, password = decoded.partition(":")
-            except Exception:
-                username = password = ""
-            if (
-                APP_USERNAME
-                and APP_PASSWORD
-                and hmac.compare_digest(username, APP_USERNAME)
-                and hmac.compare_digest(password, APP_PASSWORD)
-            ):
-                ok = True  # account ops condiviso: identità anonima (bootstrap)
-            elif username and _check_user_credentials(username, password):
-                ok = True
-                identity = username.strip().lower()
-        if not ok:
-            return Response(
-                status_code=401,
-                headers={"WWW-Authenticate": 'Basic realm="financial-app"'},
-            )
+        identity: str | None = _session_identity(request)
+        if identity is None:
+            header = request.headers.get("authorization", "")
+            scheme, _, param = header.partition(" ")
+            basic_ok = False
+            if scheme.lower() == "basic" and param:
+                try:
+                    decoded = base64.b64decode(param).decode("utf-8")
+                    username, _, password = decoded.partition(":")
+                except Exception:
+                    username = password = ""
+                if (
+                    APP_USERNAME
+                    and APP_PASSWORD
+                    and hmac.compare_digest(username, APP_USERNAME)
+                    and hmac.compare_digest(password, APP_PASSWORD)
+                ):
+                    basic_ok = True  # account ops condiviso: identità anonima (bootstrap)
+                elif username and _check_user_credentials(username, password):
+                    basic_ok = True
+                    identity = username.strip().lower()
+                else:
+                    # Basic errato: 401 secco, senza popup
+                    return JSONResponse(
+                        {"detail": "credenziali non valide"}, status_code=401
+                    )
+            if not basic_ok:
+                # Nessuna sessione né Basic: il browser va alla pagina di login,
+                # le chiamate API/statici ricevono 401 JSON (fetch del frontend).
+                if (
+                    request.method == "GET"
+                    and "text/html" in request.headers.get("accept", "")
+                ):
+                    return RedirectResponse("/login", status_code=302)
+                return JSONResponse(
+                    {"detail": "autenticazione richiesta"}, status_code=401
+                )
         if identity:
             # Identità autenticata: la inietta come header interno (fidato) per
             # _request_user → _ctx_cliente → cliente/catalog/tabelle del cliente.
@@ -1940,6 +2022,168 @@ def set_anomalia(request: Request, payload: dict[str, Any]):
         bk, fonte, tipo, ctx["cliente_id"], user,
     )
     return {"bk": bk.strip(), "fonte": fonte, "tipo": tipo.strip(), "verificata": True}
+
+
+# --- Pagina di login (modalità APP_USER_AUTH=table, hosting esterno) ---
+# Pagina self-contained servita da FastAPI (niente dipendenze frontend):
+# fa POST a /api/login e riceve il cookie di sessione firmato. Su Databricks
+# Apps non è usata (login OAuth della piattaforma).
+_LOGIN_PAGE_HTML = """<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Accesso — Dashboard Finanze</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
+         background:#0f1419; color:#e6e6e6; font-family:system-ui,"Segoe UI",Roboto,sans-serif; }
+  .card { width:100%; max-width:380px; padding:2.5rem 2.25rem; background:#161c23;
+          border:1px solid #263039; border-radius:14px; box-shadow:0 10px 40px rgba(0,0,0,.45); }
+  h1 { margin:0 0 .35rem; font-size:1.35rem; }
+  p.sub { margin:0 0 1.75rem; color:#8b98a5; font-size:.9rem; }
+  label { display:block; margin-bottom:.35rem; font-size:.85rem; color:#aab6c2; }
+  input { width:100%; padding:.65rem .8rem; margin-bottom:1.1rem; background:#0f1419;
+          color:#e6e6e6; border:1px solid #2c3742; border-radius:8px; font-size:1rem; }
+  input:focus { outline:none; border-color:#4da3ff; }
+  button { width:100%; padding:.7rem; background:#2f81f7; border:none; border-radius:8px;
+           color:#fff; font-size:1rem; font-weight:600; cursor:pointer; }
+  button:hover { background:#3b8bfd; }
+  button:disabled { opacity:.6; cursor:default; }
+  .errore { display:none; margin:0 0 1rem; padding:.6rem .8rem; background:#3a1d24;
+            border:1px solid #7f2b3b; color:#ff9aa7; border-radius:8px; font-size:.85rem; }
+  .nota { margin:1.25rem 0 0; font-size:.75rem; color:#66727e; text-align:center; }
+</style>
+</head>
+<body>
+  <form class="card" id="f">
+    <h1>Dashboard Finanze</h1>
+    <p class="sub">Accedi con le credenziali del tuo cliente</p>
+    <div class="errore" id="err"></div>
+    <label for="u">Email / utenza</label>
+    <input id="u" type="text" required autofocus autocomplete="username">
+    <label for="p">Password</label>
+    <input id="p" type="password" required autocomplete="current-password">
+    <button type="submit" id="b">Accedi</button>
+    <p class="nota">Password dimenticata? Contatta l'amministrazione.</p>
+  </form>
+<script>
+  const f = document.getElementById('f'), err = document.getElementById('err'),
+        b = document.getElementById('b'), u = document.getElementById('u'),
+        p = document.getElementById('p');
+  f.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    err.style.display = 'none'; b.disabled = true; b.textContent = 'Accesso in corso…';
+    try {
+      const r = await fetch('/api/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: u.value, password: p.value }),
+      });
+      if (r.ok) { location.replace('/'); return; }
+      const d = await r.json().catch(() => ({}));
+      err.textContent = d.detail || 'Credenziali non valide';
+      err.style.display = 'block';
+    } catch (ex) {
+      err.textContent = 'Errore di rete, riprova';
+      err.style.display = 'block';
+    } finally {
+      b.disabled = false; b.textContent = 'Accedi';
+    }
+  });
+</script>
+</body>
+</html>"""
+
+
+@app.get("/login")
+def login_page(request: Request):
+    """Pagina di login: se già autenticato (sessione o Basic) rimanda all'app."""
+    if _session_identity(request) is not None:
+        return RedirectResponse("/", status_code=302)
+    header = request.headers.get("authorization", "")
+    scheme, _, param = header.partition(" ")
+    if scheme.lower() == "basic" and param:
+        try:
+            decoded = base64.b64decode(param).decode("utf-8")
+            username, _, password = decoded.partition(":")
+            if (
+                APP_USERNAME
+                and APP_PASSWORD
+                and hmac.compare_digest(username, APP_USERNAME)
+                and hmac.compare_digest(password, APP_PASSWORD)
+            ):
+                return RedirectResponse("/", status_code=302)
+            if username and _check_user_credentials(username, password):
+                return RedirectResponse("/", status_code=302)
+        except Exception:
+            pass
+    return HTMLResponse(_LOGIN_PAGE_HTML)
+
+
+def _is_secure_request(request: Request) -> bool:
+    """Cookie Secure solo su HTTPS (diretto o dietro reverse proxy)."""
+    proto = request.headers.get("x-forwarded-proto", "").lower()
+    return request.url.scheme == "https" or proto == "https"
+
+
+@app.post("/api/login")
+def api_login(request: Request, payload: dict[str, Any]):
+    """Verifica le credenziali e emette il cookie di sessione firmato.
+
+    Utenti: clienti_utenti.password_hash (stessa verifica del Basic auth).
+    Account ops: APP_USERNAME/APP_PASSWORD (identità anonima). Il cookie è
+    HttpOnly, SameSite=Lax, TTL 7 giorni, vincolato all'hash della password.
+    """
+    if not APP_USER_AUTH:
+        raise HTTPException(status_code=404, detail="login non attivo su questa installazione")
+    username = str(payload.get("username") or "").strip()
+    password = str(payload.get("password") or "")
+    if not username or not password:
+        raise HTTPException(status_code=400, detail="username e password obbligatori")
+    identity: str | None = None
+    fingerprint = ""
+    if (
+        APP_USERNAME
+        and APP_PASSWORD
+        and hmac.compare_digest(username, APP_USERNAME)
+        and hmac.compare_digest(password, APP_PASSWORD)
+    ):
+        identity = APP_USERNAME.strip().lower()
+        fingerprint = "admin"
+    else:
+        stored = _utenti_auth().get(username.lower())
+        if stored and _verify_password(password, stored):
+            identity = username.lower()
+            fingerprint = _hash_fingerprint(stored)
+            # login riuscito: entra anche nella cache Basic (cookie perso → Basic ok)
+            _auth_cache[(identity, hashlib.sha256(password.encode("utf-8")).hexdigest())] = time.time()
+    if identity is None:
+        time.sleep(0.3)  # piccolo freno ai tentativi (oltre al costo PBKDF2)
+        logger.warning("Login fallito per l'utente '%s'", username)
+        raise HTTPException(status_code=401, detail="credenziali non valide")
+    token = _session_token(identity, fingerprint)
+    resp = JSONResponse({"ok": True, "utente": identity})
+    resp.set_cookie(
+        _SESSION_COOKIE,
+        token,
+        max_age=_SESSION_TTL,
+        httponly=True,
+        samesite="lax",
+        secure=_is_secure_request(request),
+        path="/",
+    )
+    logger.info("Login ok: utente '%s' (sessione emessa)", identity)
+    return resp
+
+
+@app.post("/api/logout")
+def api_logout():
+    """Elimina il cookie di sessione."""
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie(_SESSION_COOKIE, path="/")
+    return resp
 
 
 # --- Static Files Setup ---
