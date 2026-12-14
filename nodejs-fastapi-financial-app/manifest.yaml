@@ -1,3 +1,0 @@
-version: 1
-name: "financial-app"
-description: "Dashboard finanze personali multi-cliente (FastAPI + React) su tabelle Unity Catalog del framework ETL."
