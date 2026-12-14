@@ -1,0 +1,15 @@
+# Dipendenze per eseguire l'app FUORI da Databricks (backend locale su DuckDB
+# e deploy su hosting generico). Su Databricks Apps si continua a usare
+# requirements.txt (con constraints.txt).
+fastapi==0.162.0
+uvicorn==0.54.0
+aiofiles==23.2.1
+python-multipart==0.0.32
+# Backend dati locale (DATA_BACKEND=local)
+duckdb>=1.1.0
+# Solo se si vuole il backend Databricks da host esterno (DATA_BACKEND=databricks)
+# o per eseguire scripts/export_to_local.py
+databricks-sdk>=0.45.0
+# Solo per scripts/export_to_local.py (scrittura parquet)
+pandas>=2.0.0
+pyarrow>=14.0.0
