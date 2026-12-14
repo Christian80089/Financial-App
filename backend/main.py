@@ -2302,7 +2302,7 @@ def admin_utenti(request: Request):
             f"FROM {CONFIG_SCHEMA}.clienti_utenti cu "
             f"LEFT JOIN {CONFIG_SCHEMA}.clienti c ON c.cliente_id = cu.cliente_id "
             f"LEFT JOIN ("
-            f"  SELECT cliente_id, piano_id, "
+            f"  SELECT cliente_id, abbonamento_id, piano_id, "
             f"  CAST(valido_dal AS STRING) AS valido_dal, "
             f"  CAST(valido_al AS STRING) AS valido_al, "
             f"  stato AS stato_abb, "
