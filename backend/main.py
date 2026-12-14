@@ -185,12 +185,8 @@ def _session_token(user: str, fingerprint: str) -> str:
     return f"{body}.{sig}"
 
 
-def _session_identity(request: Request) -> str | None:
-    """Cookie di sessione → identità, se firma valida, non scaduto e con
-    fingerprint ancora corrispondente alla password salvata."""
-    token = request.cookies.get(_SESSION_COOKIE)
-    if not token:
-        return None
+def _session_payload(token: str) -> dict[str, Any] | None:
+    """Token di sessione → payload, se la firma HMAC è valida."""
     try:
         body, sig = token.split(".", 1)
         calc = hmac.new(
@@ -199,6 +195,22 @@ def _session_identity(request: Request) -> str | None:
         if not hmac.compare_digest(calc, sig):
             return None
         payload = json.loads(base64.urlsafe_b64decode(body.encode("ascii")))
+        return payload if isinstance(payload, dict) else None
+    except Exception:
+        return None
+
+
+def _session_identity(request: Request, cookie: str = _SESSION_COOKIE) -> str | None:
+    """Cookie di sessione → identità, se firma valida, non scaduto e con
+    fingerprint ancora corrispondente alla password salvata. `cookie`
+    permette di validare anche il token di impersonazione admin (supporto)."""
+    token = request.cookies.get(cookie)
+    if not token:
+        return None
+    try:
+        payload = _session_payload(token)
+        if payload is None:
+            return None
         user = str(payload.get("u", "")).strip().lower()
         fp = str(payload.get("h", ""))
         ts = int(payload.get("t", 0))
@@ -232,7 +244,11 @@ async def optional_basic_auth(request: Request, call_next):
             for k, v in request.scope.get("headers", [])
             if k.lower() not in forwarded
         ]
-        identity: str | None = _session_identity(request)
+        # Impersonazione admin (supporto): cookie dedicato con precedenza
+        # sulla sessione normale; l'admin conserva la propria sessione.
+        identity: str | None = _session_identity(
+            request, cookie=_IMPERSONA_COOKIE
+        ) or _session_identity(request)
         if identity is None:
             header = request.headers.get("authorization", "")
             scheme, _, param = header.partition(" ")
@@ -297,10 +313,12 @@ async def optional_basic_auth(request: Request, call_next):
     return await call_next(request)
 
 # --- Databricks / Unity Catalog config ---
-# CATALOG resta solo come default del bootstrap (DuckDB locale e usi residui):
-# il perimetro dati reale è per cliente, risolto da _ctx_cliente (config da
-# tabelle: clienti, clienti_utenti, piani, abbonamenti, fonti_cliente).
-CATALOG = os.environ.get("BOLLETTE_CATALOG", "workspace")
+# Nessun catalog è cablato (né "workspace" né altro): il perimetro dati è
+# SEMPRE per cliente e risolto a ogni richiesta da _ctx_cliente tramite le
+# tabelle di config (clienti.uc_catalog + fonti_cliente). _TIPI sotto contiene
+# solo lo schema standard del framework (schema cur + nome tabella, SENZA
+# catalog): il catalog reale del cliente è applicato da _ctx_tipi. Per questo
+# la variabile d'ambiente BOLLETTE_CATALOG non esiste più.
 CACHE_TTL_SECONDS = 300
 
 # Configurazione per tipo (luce / gas / acqua / tari / condominio / aci / internet / assicurazioni / stipendio): tabelle curate
@@ -309,8 +327,8 @@ CACHE_TTL_SECONDS = 300
 # stipendio: voci busta paga.
 _TIPI: dict[str, dict[str, str]] = {
     "luce": {
-        "header_table": f"{CATALOG}.cur.bollette_luce_header",
-        "detail_table": f"{CATALOG}.cur.bollette_luce_dettaglio",
+        "header_table": "cur.bollette_luce_header",
+        "detail_table": "cur.bollette_luce_dettaglio",
         "header_columns": """
   file_path, file_name, fornitore, numero_fattura, codice_fornitura,
   codice_pod, indirizzo_fatturazione,
@@ -323,8 +341,8 @@ _TIPI: dict[str, dict[str, str]] = {
 """,
     },
     "gas": {
-        "header_table": f"{CATALOG}.cur.bollette_gas_header",
-        "detail_table": f"{CATALOG}.cur.bollette_gas_dettaglio",
+        "header_table": "cur.bollette_gas_header",
+        "detail_table": "cur.bollette_gas_dettaglio",
         "header_columns": """
   file_path, file_name, fornitore, numero_fattura, codice_fornitura,
   codice_pod, categoria_uso, matricola_contatore,
@@ -338,8 +356,8 @@ _TIPI: dict[str, dict[str, str]] = {
     },
     # Acqua: bollette del servizio idrico integrato (Comune di San Tammaro).
     "acqua": {
-        "header_table": f"{CATALOG}.cur.bollette_acqua_header",
-        "detail_table": f"{CATALOG}.cur.bollette_acqua_dettaglio",
+        "header_table": "cur.bollette_acqua_header",
+        "detail_table": "cur.bollette_acqua_dettaglio",
         "header_columns": """
   file_path, file_name, fornitore, numero_fattura,
   indirizzo_fornitura, tipologia_fattura, tipologia_tariffa,
@@ -354,8 +372,8 @@ _TIPI: dict[str, dict[str, str]] = {
     # numero_avviso e data_avviso sono aliasati come numero_fattura/data_fattura
     # così la dashboard bollette del frontend li riusa senza modifiche.
     "tari": {
-        "header_table": f"{CATALOG}.cur.bollette_tari_header",
-        "detail_table": f"{CATALOG}.cur.bollette_tari_dettaglio",
+        "header_table": "cur.bollette_tari_header",
+        "detail_table": "cur.bollette_tari_dettaglio",
         "header_columns": """
   file_path, file_name, fornitore, numero_avviso AS numero_fattura,
   data_avviso AS data_fattura, codice_utenza,
@@ -379,8 +397,8 @@ _TIPI: dict[str, dict[str, str]] = {
     # ogni rata come quantita, così la dashboard bollette del frontend li riusa
     # senza modifiche.
     "condominio": {
-        "header_table": f"{CATALOG}.cur.spese_condominio_header",
-        "detail_table": f"{CATALOG}.cur.spese_condominio_dettaglio",
+        "header_table": "cur.spese_condominio_header",
+        "detail_table": "cur.spese_condominio_dettaglio",
         "header_columns": """
   file_path, file_name, fornitore, ente, amministratore, condominio_indirizzo,
   unita_immobiliare_codice,
@@ -403,8 +421,8 @@ _TIPI: dict[str, dict[str, str]] = {
     # e numero_versamento come numero_fattura, così la dashboard bollette del
     # frontend li riusa senza modifiche.
     "aci": {
-        "header_table": f"{CATALOG}.cur.costi_aci_header",
-        "detail_table": f"{CATALOG}.cur.costi_aci_dettaglio",
+        "header_table": "cur.costi_aci_header",
+        "detail_table": "cur.costi_aci_dettaglio",
         "header_columns": """
   file_path, file_name, fornitore, targa, tipo_veicolo, alimentazione,
   classe_ambientale, potenza_kw, destinazione_uso, causale_versamento,
@@ -426,8 +444,8 @@ _TIPI: dict[str, dict[str, str]] = {
     # Internet: fatture di connettività (fibra/telefonia), pattern bollette luce
     # (stesse colonne, nessun alias: il dettaglio riusa il default luce).
     "internet": {
-        "header_table": f"{CATALOG}.cur.bollette_internet_header",
-        "detail_table": f"{CATALOG}.cur.bollette_internet_dettaglio",
+        "header_table": "cur.bollette_internet_header",
+        "detail_table": "cur.bollette_internet_dettaglio",
         "header_columns": """
   file_path, file_name, fornitore, codice_fornitura, tipo_servizio,
   indirizzo_fornitura,
@@ -442,8 +460,8 @@ _TIPI: dict[str, dict[str, str]] = {
     # sono aliasati come numero_fattura/data_fattura (pattern tari/aci) così la
     # dashboard bollette del frontend li riusa senza modifiche.
     "assicurazioni": {
-        "header_table": f"{CATALOG}.cur.polizze_assicurazioni_header",
-        "detail_table": f"{CATALOG}.cur.polizze_assicurazioni_dettaglio",
+        "header_table": "cur.polizze_assicurazioni_header",
+        "detail_table": "cur.polizze_assicurazioni_dettaglio",
         "header_columns": """
   file_path, file_name, fornitore, tipo_documento, tipo_polizza,
   numero_polizza, targa, frequenza_pagamento,
@@ -463,8 +481,8 @@ _TIPI: dict[str, dict[str, str]] = {
     },
     # Buste paga: header una riga per busta, dettaglio una riga per voce.
     "stipendio": {
-        "header_table": f"{CATALOG}.cur.entrate_stipendio_header",
-        "detail_table": f"{CATALOG}.cur.entrate_stipendio_dettaglio",
+        "header_table": "cur.entrate_stipendio_header",
+        "detail_table": "cur.entrate_stipendio_dettaglio",
         "header_columns": """
   file_path, file_name, datore_lavoro, azienda,
   mese_numero, anno, periodo_paga, periodo_data,
@@ -485,8 +503,8 @@ _TIPI: dict[str, dict[str, str]] = {
     # Estratti conto bancari (ING Conto Corrente Arancio): header una riga per
     # estratto, dettaglio una riga per movimento (uscita o entrata).
     "estratti_conto": {
-        "header_table": f"{CATALOG}.cur.estratti_conto_header",
-        "detail_table": f"{CATALOG}.cur.estratti_conto_movimenti",
+        "header_table": "cur.estratti_conto_header",
+        "detail_table": "cur.estratti_conto_movimenti",
         "header_columns": """
   file_path, file_name, fornitore, banca, tipo_conto, frequenza,
   data_riferimento, data_inizio_movimenti, data_fine_movimenti,
@@ -676,6 +694,23 @@ def _esc_sql(value: Any) -> str:
     return str(value).replace("'", "''")
 
 
+def _utente_bloccato(identita: str) -> bool:
+    """True se l'utente è sospeso dall'amministrazione (bloccato_at non NULL).
+
+    Usato al login e nei gate di accesso: bloccare NON tocca la password,
+    così lo sblocco ripristina l'accesso senza ridistribuire le credenziali.
+    """
+    try:
+        righe = run_query(
+            f"SELECT bloccato_at FROM {CONFIG_SCHEMA}.clienti_utenti "
+            f"WHERE LOWER(identita) = '{_esc_sql(identita).lower()}' LIMIT 1"
+        )
+        return bool(righe and righe[0].get("bloccato_at"))
+    except Exception:
+        logger.warning("Check blocco utente '%s' fallito", identita, exc_info=True)
+        return False
+
+
 def _ctx_tipi(uc_catalog: str, fonti_cfg: dict[str, Any]) -> dict[str, dict]:
     """Tipi del cliente: stesse colonne dello schema standard del framework,
     nomi tabelle dal suo config fonti prefissati sul suo catalog."""
@@ -702,7 +737,7 @@ def _ctx_cliente(request: Request, refresh: bool = False) -> dict[str, Any]:
     now = time.time()
     rows = run_query(f"""
       SELECT c.cliente_id, c.nome, c.uc_catalog, c.stato,
-             a.piano_id, a.stato AS stato_abb
+             a.piano_id, a.stato AS stato_abb, u.bloccato_at
       FROM {CONFIG_SCHEMA}.clienti_utenti u
       JOIN {CONFIG_SCHEMA}.clienti c ON c.cliente_id = u.cliente_id
       LEFT JOIN {CONFIG_SCHEMA}.abbonamenti a
@@ -712,6 +747,11 @@ def _ctx_cliente(request: Request, refresh: bool = False) -> dict[str, Any]:
     """)
     if rows:
         c = rows[0]
+        if c.get("bloccato_at"):
+            raise HTTPException(
+                status_code=403,
+                detail="account sospeso dall'amministrazione: accesso non consentito",
+            )
         if c["stato"] != "attivo":
             raise HTTPException(
                 status_code=403,
@@ -938,7 +978,7 @@ def get_bollette(request: Request, tipo: str = "luce", refresh: bool = False):
     return payload
 
 # --- Overview: entrate e uscite categorizzate da tutte le fonti ---
-# Legge la view workspace.cur.vw_overview_entrate_uscite: una riga per documento
+# Legge la view vw_overview_entrate_uscite nel catalog del cliente: una riga per documento
 # (fattura, avviso, busta paga, sollecito, bollo) o movimento bancario, da tutte
 # le tabelle cur generate dai notebook della folder Transformation.
 def _overview_sql(ctx: dict[str, Any]) -> str:
@@ -2171,6 +2211,15 @@ def api_login(request: Request, payload: dict[str, Any]):
         if stored and _verify_password(password, stored):
             identity = username.lower()
             fingerprint = _hash_fingerprint(stored)
+            if _utente_bloccato(identity):
+                logger.warning("Login rifiutato: utente '%s' sospeso", identity)
+                raise HTTPException(
+                    status_code=403,
+                    detail=(
+                        "account sospeso dall'amministrazione: "
+                        "contattare l'assistenza"
+                    ),
+                )
             # login riuscito: entra anche nella cache Basic (cookie perso → Basic ok)
             _auth_cache[(identity, hashlib.sha256(password.encode("utf-8")).hexdigest())] = time.time()
     if identity is None:
@@ -2194,9 +2243,10 @@ def api_login(request: Request, payload: dict[str, Any]):
 
 @app.post("/api/logout")
 def api_logout():
-    """Elimina il cookie di sessione."""
+    """Esci dall'app: elimina la sessione e ogni cookie di impersonazione."""
     resp = JSONResponse({"ok": True})
     resp.delete_cookie(_SESSION_COOKIE, path="/")
+    resp.delete_cookie(_IMPERSONA_COOKIE, path="/")
     return resp
 
 
@@ -2232,16 +2282,175 @@ def admin_utenti(request: Request):
     """Elenco degli account: identità, cliente, accesso esterno attivo."""
     _require_admin(request)
     try:
+        # Abbonamento "rappresentativo" per cliente: quello attivo se esiste,
+        # altrimenti il più recente per scadenza (rn = 1).
         righe = run_query(
             f"SELECT cu.identita, cu.cliente_id, c.nome AS cliente_nome, "
-            f"(cu.password_hash IS NOT NULL) AS accesso_esterno "
+            f"c.nome_persona, c.cognome, c.email_personale, c.telefono, "
+            f"c.indirizzo, (cu.password_hash IS NOT NULL) AS accesso_esterno, "
+            f"(cu.bloccato_at IS NOT NULL) AS bloccato, "
+            f"CAST(cu.bloccato_at AS STRING) AS bloccato_il, cu.bloccato_da, "
+            f"ab.abbonamento_id, ab.piano_id, ab.valido_dal, ab.valido_al, "
+            f"ab.stato_abb, ab.abbonamento_attivo "
             f"FROM {CONFIG_SCHEMA}.clienti_utenti cu "
             f"LEFT JOIN {CONFIG_SCHEMA}.clienti c ON c.cliente_id = cu.cliente_id "
+            f"LEFT JOIN ("
+            f"  SELECT cliente_id, piano_id, "
+            f"  CAST(valido_dal AS STRING) AS valido_dal, "
+            f"  CAST(valido_al AS STRING) AS valido_al, "
+            f"  stato AS stato_abb, "
+            f"  (stato = 'attivo' AND current_date() BETWEEN valido_dal "
+            f"  AND valido_al) AS abbonamento_attivo, "
+            f"  ROW_NUMBER() OVER (PARTITION BY cliente_id "
+            f"  ORDER BY (stato = 'attivo' AND current_date() BETWEEN "
+            f"  valido_dal AND valido_al) DESC, valido_al DESC) AS rn "
+            f"  FROM {CONFIG_SCHEMA}.abbonamenti"
+            f") ab ON ab.cliente_id = cu.cliente_id AND ab.rn = 1 "
             f"ORDER BY cu.cliente_id, cu.identita"
         )
     except Exception as exc:
         raise _internal_error("Errore lettura utenti", exc)
-    return {"righe": righe, "n": len(righe)}
+    try:
+        clienti = run_query(
+            f"SELECT c.cliente_id, c.nome, c.stato, "
+            f"ab.abbonamento_id, ab.piano_id, ab.valido_dal, ab.valido_al, "
+            f"ab.stato_abb, ab.abbonamento_attivo "
+            f"FROM {CONFIG_SCHEMA}.clienti c "
+            f"LEFT JOIN ("
+            f"  SELECT cliente_id, abbonamento_id, piano_id, "
+            f"  CAST(valido_dal AS STRING) AS valido_dal, "
+            f"  CAST(valido_al AS STRING) AS valido_al, "
+            f"  stato AS stato_abb, "
+            f"  (stato = 'attivo' AND current_date() BETWEEN valido_dal "
+            f"  AND valido_al) AS abbonamento_attivo, "
+            f"  ROW_NUMBER() OVER (PARTITION BY cliente_id "
+            f"  ORDER BY (stato = 'attivo' AND current_date() BETWEEN "
+            f"  valido_dal AND valido_al) DESC, valido_al DESC) AS rn "
+            f"  FROM {CONFIG_SCHEMA}.abbonamenti"
+            f") ab ON ab.cliente_id = c.cliente_id AND ab.rn = 1 "
+            f"ORDER BY c.cliente_id"
+        )
+    except Exception as exc:
+        raise _internal_error("Errore lettura clienti", exc)
+    try:
+        piani = run_query(
+            f"SELECT piano_id, nome, attivo FROM {CONFIG_SCHEMA}.piani "
+            f"ORDER BY piano_id"
+        )
+    except Exception as exc:
+        raise _internal_error("Errore lettura piani", exc)
+    return {
+        "righe": righe,
+        "n": len(righe),
+        # elenco clienti (con abbonamento rappresentativo) + piani + admin
+        "clienti": clienti,
+        "piani": piani,
+        "me": _request_user(request),
+    }
+
+
+@app.post("/api/admin/utenti")
+def admin_crea_utente(request: Request, payload: dict[str, Any]):
+    """Crea un nuovo utente: identità (email) + cliente + password facoltativa
+    (vuota = generata, mostrata UNA volta). Il nuovo utente vede solo i dati
+    del cliente assegnato. Il cliente deve esistere ed essere attivo."""
+    admin = _require_admin(request)
+    identita = str(payload.get("identita") or "").strip().lower()
+    cliente_id = str(payload.get("cliente_id") or "").strip()
+    if not identita or "@" not in identita or "." not in identita.split("@", 1)[1]:
+        raise HTTPException(status_code=400, detail="identita non valida: serve un'email")
+    if not cliente_id:
+        raise HTTPException(status_code=400, detail="cliente_id mancante")
+    password = payload.get("password")
+    if password is None or str(password) == "":
+        password = _genera_password()
+        generata = True
+    else:
+        password = str(password)
+        if len(password) < 8:
+            raise HTTPException(
+                status_code=400, detail="password troppo corta: minimo 8 caratteri"
+            )
+        generata = False
+    try:
+        clienti = run_query(
+            f"SELECT cliente_id, stato FROM {CONFIG_SCHEMA}.clienti "
+            f"WHERE cliente_id = '{_esc_sql(cliente_id)}'"
+        )
+        if not clienti:
+            raise HTTPException(status_code=404, detail=f"cliente non trovato: {cliente_id}")
+        if str(clienti[0].get("stato") or "").lower() != "attivo":
+            raise HTTPException(
+                status_code=400, detail=f"cliente non attivo: {cliente_id}"
+            )
+        esistenti = [
+            r["identita"].strip().lower()
+            for r in run_query(f"SELECT identita FROM {CONFIG_SCHEMA}.clienti_utenti")
+        ]
+        if identita in esistenti:
+            raise HTTPException(
+                status_code=409, detail=f"identita già esistente: {identita}"
+            )
+        h = _hash_password(password)
+        run_query(
+            f"INSERT INTO {CONFIG_SCHEMA}.clienti_utenti "
+            f"(cliente_id, identita, creato_at, password_hash) "
+            f"VALUES ('{_esc_sql(cliente_id)}', '{_esc_sql(identita)}', "
+            f"current_timestamp(), '{_esc_sql(h)}')"
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise _internal_error("Errore creazione utente", exc)
+    _user_cache["ts"] = 0.0
+    logger.info(
+        "Utente '%s' (cliente '%s') creato dall'admin '%s'", identita, cliente_id, admin
+    )
+    return {
+        "ok": True,
+        "identita": identita,
+        "cliente_id": cliente_id,
+        "generata": generata,
+        "password": password if generata else None,
+    }
+
+
+@app.post("/api/admin/utenti/delete")
+def admin_elimina_utente(request: Request, payload: dict[str, Any]):
+    """Elimina un utente da clienti_utenti: perde accesso esterno e mappatura
+    al cliente (i dati del cliente restano intatti). L'admin non può
+    eliminare il proprio account, altrimenti perderebbe l'accesso alle
+    dashboard. Le sessioni attive di quell'utente restano valide al massimo
+    fino alla rotazione della password o alla scadenza (fingerprint su hash
+    che ora non esiste più)."""
+    admin = _require_admin(request)
+    identita = str(payload.get("identita") or "").strip().lower()
+    if not identita:
+        raise HTTPException(status_code=400, detail="identita mancante")
+    if identita == admin:
+        raise HTTPException(
+            status_code=400, detail="non puoi eliminare il tuo account"
+        )
+    try:
+        esistenti = [
+            r["identita"].strip().lower()
+            for r in run_query(f"SELECT identita FROM {CONFIG_SCHEMA}.clienti_utenti")
+        ]
+        if identita not in esistenti:
+            raise HTTPException(
+                status_code=404, detail=f"identita non trovata: {identita}"
+            )
+        run_query(
+            f"DELETE FROM {CONFIG_SCHEMA}.clienti_utenti "
+            f"WHERE LOWER(identita) = '{_esc_sql(identita)}'"
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise _internal_error("Errore eliminazione utente", exc)
+    _user_cache["ts"] = 0.0
+    logger.info("Utente '%s' eliminato dall'admin '%s'", identita, admin)
+    return {"ok": True, "identita": identita}
 
 
 @app.post("/api/admin/utenti/password")
@@ -2298,6 +2507,524 @@ def admin_utenti_password(request: Request, payload: dict[str, Any]):
         "generata": generata,
         # la password in chiaro torna SOLO se generata (da mostrare una volta)
         "password": password if generata else None,
+    }
+
+
+@app.post("/api/admin/utenti/blocca")
+def admin_utenti_blocca(request: Request, payload: dict[str, Any]):
+    """Sospende (bloccato=true) o riattiva (false) l'accesso all'app di un
+    utente: bloccato → login rifiutato, popup di blocco e 403 su tutte le
+    API dati. La password NON è toccata: lo sblocco ripristina l'accesso
+    senza ridistribuire le credenziali. L'admin non può bloccare se stesso.
+    """
+    admin = _require_admin(request)
+    identita = str(payload.get("identita") or "").strip().lower()
+    bloccato = bool(payload.get("bloccato"))
+    if not identita:
+        raise HTTPException(status_code=400, detail="identita mancante")
+    if identita == admin and bloccato:
+        raise HTTPException(status_code=400, detail="non puoi bloccare il tuo account")
+    try:
+        esistenti = run_query(
+            f"SELECT identita FROM {CONFIG_SCHEMA}.clienti_utenti "
+            f"WHERE LOWER(identita) = '{_esc_sql(identita)}'"
+        )
+        if not esistenti:
+            raise HTTPException(
+                status_code=404, detail=f"identita non trovata: {identita}"
+            )
+        if bloccato:
+            run_query(
+                f"UPDATE {CONFIG_SCHEMA}.clienti_utenti "
+                f"SET bloccato_at = current_timestamp(), "
+                f"bloccato_da = '{_esc_sql(admin)}' "
+                f"WHERE LOWER(identita) = '{_esc_sql(identita)}'"
+            )
+        else:
+            run_query(
+                f"UPDATE {CONFIG_SCHEMA}.clienti_utenti "
+                f"SET bloccato_at = NULL, bloccato_da = NULL "
+                f"WHERE LOWER(identita) = '{_esc_sql(identita)}'"
+            )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise _internal_error("Errore blocco/sblocco utente", exc)
+    # refill immediato della cache identità (il login deve vedere il blocco)
+    _user_cache["ts"] = 0.0
+    logger.info(
+        "Utente '%s' %s dall'admin '%s'",
+        identita, "bloccato" if bloccato else "sbloccato", admin,
+    )
+    return {"ok": True, "identita": identita, "bloccato": bloccato}
+
+
+# --- Gestione abbonamenti e clienti (rinnovo piani e accesso all'app) ---
+def _abb_rappresentativo(cliente_id: str) -> dict[str, Any] | None:
+    """Abbonamento rappresentativo del cliente (quello attivo, altrimenti il
+    più recente per scadenza) oppure None se non ne ha nessuno."""
+    righe = run_query(
+        f"SELECT abbonamento_id, piano_id, valido_dal, valido_al, stato "
+        f"FROM {CONFIG_SCHEMA}.abbonamenti "
+        f"WHERE cliente_id = '{_esc_sql(cliente_id)}' "
+        f"ORDER BY (stato = 'attivo' AND current_date() BETWEEN valido_dal "
+        f"AND valido_al) DESC, valido_al DESC LIMIT 1"
+    )
+    return righe[0] if righe else None
+
+
+@app.post("/api/admin/abbonamenti")
+def admin_abbonamenti(request: Request, payload: dict[str, Any]):
+    """Rinnova, sospende o riattiva l'abbonamento di un cliente.
+
+    azione='rinnova' richiede valido_al (YYYY-MM-DD): estende la validità
+    dell'abbonamento rappresentativo e lo riporta attivo (piano_id
+    facoltativo: se assente resta quello attuale, alla creazione 'base');
+    se il cliente non ha abbonamenti ne crea uno da oggi. azione='sospendi'
+    / 'riattiva' cambiano solo lo stato. Effetto immediato: la cache ctx
+    del cliente è invalidata, gli utenti vedono il popup o rientrano al
+    prossimo caricamento.
+    """
+    admin = _require_admin(request)
+    cliente_id = str(payload.get("cliente_id") or "").strip()
+    azione = str(payload.get("azione") or "").strip().lower()
+    if not cliente_id:
+        raise HTTPException(status_code=400, detail="cliente_id mancante")
+    if azione not in ("rinnova", "sospendi", "riattiva"):
+        raise HTTPException(status_code=400, detail=f"azione non valida: {azione!r}")
+    valido_al = payload.get("valido_al")
+    piano_id = payload.get("piano_id")
+    try:
+        clienti = run_query(
+            f"SELECT cliente_id FROM {CONFIG_SCHEMA}.clienti "
+            f"WHERE cliente_id = '{_esc_sql(cliente_id)}'"
+        )
+        if not clienti:
+            raise HTTPException(
+                status_code=404, detail=f"cliente non trovato: {cliente_id}"
+            )
+        if azione == "rinnova":
+            try:
+                al = datetime.strptime(
+                    str(valido_al or "").strip(), "%Y-%m-%d"
+                ).date().isoformat()
+            except ValueError:
+                raise HTTPException(
+                    status_code=400, detail="valido_al deve essere YYYY-MM-DD"
+                )
+            abb = _abb_rappresentativo(cliente_id)
+            piano_s = str(piano_id or "").strip() or (abb or {}).get("piano_id") or "base"
+            if str(piano_id or "").strip():
+                piani_ok = run_query(
+                    f"SELECT piano_id FROM {CONFIG_SCHEMA}.piani "
+                    f"WHERE piano_id = '{_esc_sql(piano_s)}'"
+                )
+                if not piani_ok:
+                    raise HTTPException(
+                        status_code=404, detail=f"piano non trovato: {piano_s}"
+                    )
+            if abb:
+                run_query(
+                    f"UPDATE {CONFIG_SCHEMA}.abbonamenti "
+                    f"SET valido_al = DATE '{al}', stato = 'attivo', "
+                    f"piano_id = '{_esc_sql(piano_s)}', "
+                    f"aggiornato_da = '{_esc_sql(admin)}', "
+                    f"aggiornato_at = current_timestamp(), "
+                    f"fonte_aggiornamento = 'admin-app' "
+                    f"WHERE abbonamento_id = '{_esc_sql(abb['abbonamento_id'])}'"
+                )
+            else:
+                nuovo_id = f"abb-{cliente_id}-{piano_s}"
+                run_query(
+                    f"INSERT INTO {CONFIG_SCHEMA}.abbonamenti "
+                    f"(abbonamento_id, cliente_id, piano_id, valido_dal, valido_al, "
+                    f"stato, aggiornato_da, aggiornato_at, fonte_aggiornamento) "
+                    f"VALUES ('{_esc_sql(nuovo_id)}', '{_esc_sql(cliente_id)}', "
+                    f"'{_esc_sql(piano_s)}', current_date(), DATE '{al}', 'attivo', "
+                    f"'{_esc_sql(admin)}', current_timestamp(), 'admin-app')"
+                )
+        else:
+            abb = _abb_rappresentativo(cliente_id)
+            if not abb:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"nessun abbonamento per il cliente {cliente_id}",
+                )
+            nuovo_stato = "sospeso" if azione == "sospendi" else "attivo"
+            run_query(
+                f"UPDATE {CONFIG_SCHEMA}.abbonamenti SET stato = '{nuovo_stato}', "
+                f"aggiornato_da = '{_esc_sql(admin)}', "
+                f"aggiornato_at = current_timestamp(), "
+                f"fonte_aggiornamento = 'admin-app' "
+                f"WHERE abbonamento_id = '{_esc_sql(abb['abbonamento_id'])}'"
+            )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise _internal_error("Errore gestione abbonamento", exc)
+    # effetto immediato: la ctx del cliente è cachata 5 minuti
+    _cliente_cache.pop(cliente_id, None)
+    logger.info(
+        "Abbonamento cliente '%s': azione '%s' dall'admin '%s'",
+        cliente_id, azione, admin,
+    )
+    return {"ok": True, "cliente_id": cliente_id, "azione": azione}
+
+
+@app.post("/api/admin/clienti/stato")
+def admin_clienti_stato(request: Request, payload: dict[str, Any]):
+    """Sospende o riattiva un INTERO cliente (tutti i suoi utenti): blocca
+    l'accesso all'app per motivi amministrativi/contrattuali senza toccare i
+    singoli account né l'abbonamento."""
+    admin = _require_admin(request)
+    cliente_id = str(payload.get("cliente_id") or "").strip()
+    stato = str(payload.get("stato") or "").strip().lower()
+    if not cliente_id:
+        raise HTTPException(status_code=400, detail="cliente_id mancante")
+    if stato not in ("attivo", "sospeso"):
+        raise HTTPException(status_code=400, detail=f"stato non valido: {stato!r}")
+    try:
+        righe = run_query(
+            f"SELECT cliente_id FROM {CONFIG_SCHEMA}.clienti "
+            f"WHERE cliente_id = '{_esc_sql(cliente_id)}'"
+        )
+        if not righe:
+            raise HTTPException(
+                status_code=404, detail=f"cliente non trovato: {cliente_id}"
+            )
+        run_query(
+            f"UPDATE {CONFIG_SCHEMA}.clienti SET stato = '{stato}', "
+            f"aggiornato_at = current_timestamp(), aggiornato_da = '{_esc_sql(admin)}' "
+            f"WHERE cliente_id = '{_esc_sql(cliente_id)}'"
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise _internal_error("Errore aggiornamento stato cliente", exc)
+    _cliente_cache.pop(cliente_id, None)
+    logger.info(
+        "Cliente '%s' → stato '%s' dall'admin '%s'", cliente_id, stato, admin
+    )
+    return {"ok": True, "cliente_id": cliente_id, "stato": stato}
+
+
+# --- Impersonazione admin (accesso assistito, "login as user") ---
+# Pattern standard per il supporto: l'admin NON vede mai la password degli
+# utenti (hash irreversibile per costruzione) ma può aprire una sessione
+# "come utente". Cookie DEDICATO: la sessione admin resta valida e l'accesso
+# assistito si termina senza riloggarsi. Ogni inizio/fine è loggato; una
+# rotazione della password dell'utente invalida anche l'impersonazione.
+_IMPERSONA_COOKIE = "app_impersona"
+
+
+def _impersona_token(target: str, admin: str, fingerprint: str) -> str:
+    payload = json.dumps(
+        {"u": target, "a": admin, "h": fingerprint, "t": int(time.time())},
+        separators=(",", ":"),
+    )
+    body = base64.urlsafe_b64encode(payload.encode("utf-8")).decode("ascii")
+    sig = hmac.new(
+        _SESSION_SECRET.encode("utf-8"), body.encode("ascii"), hashlib.sha256
+    ).hexdigest()
+    return f"{body}.{sig}"
+
+
+@app.post("/api/admin/impersona")
+def admin_impersona(request: Request, payload: dict[str, Any]):
+    """Apre una sessione "come utente" (supporto). Non rivela mai la
+    password: emette un cookie di impersonazione firmato, legato all'hash
+    dell'utente, valido 4 ore."""
+    admin = _require_admin(request)
+    identita = str(payload.get("identita") or "").strip().lower()
+    if not identita:
+        raise HTTPException(status_code=400, detail="identita mancante")
+    try:
+        righe = run_query(
+            f"SELECT identita, password_hash FROM {CONFIG_SCHEMA}.clienti_utenti"
+        )
+    except Exception as exc:
+        raise _internal_error("Errore lettura utenti", exc)
+    stored = next(
+        (r["password_hash"] for r in righe if r["identita"].strip().lower() == identita),
+        None,
+    )
+    if stored is None:
+        raise HTTPException(status_code=404, detail=f"identita non trovata: {identita}")
+    if not stored:
+        raise HTTPException(
+            status_code=400,
+            detail="utente senza accesso esterno: prima impostare una password",
+        )
+    token = _impersona_token(identita, admin, _hash_fingerprint(stored))
+    resp = JSONResponse({"ok": True, "utente": identita})
+    resp.set_cookie(
+        _IMPERSONA_COOKIE,
+        token,
+        max_age=4 * 3600,
+        httponly=True,
+        samesite="lax",
+        secure=_is_secure_request(request),
+        path="/",
+    )
+    logger.warning("IMPERSONAZIONE avviata: admin '%s' → utente '%s'", admin, identita)
+    return resp
+
+
+@app.post("/api/admin/impersona/stop")
+def admin_impersona_stop(request: Request):
+    """Termina l'impersonazione: rimuove SOLO il cookie dedicato, l'admin
+    torna alla propria sessione senza riloggarsi."""
+    user = _request_user(request)
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie(_IMPERSONA_COOKIE, path="/")
+    logger.warning("IMPERSONAZIONE terminata (era attiva come '%s')", user)
+    return resp
+
+
+@app.get("/api/session")
+def session_info(request: Request):
+    """Identità della sessione corrente + stato di impersonazione (banner UI)."""
+    user = _request_user(request)
+    tok = request.cookies.get(_IMPERSONA_COOKIE)
+    payload = _session_payload(tok) if tok else None
+    impersonato = None
+    if payload is not None and user is not None:
+        impersonato = {
+            "utente": user,
+            "admin": (str(payload.get("a", "")).strip() or None),
+        }
+    return {"utente": user, "impersonato": impersonato}
+
+
+# --- Profilo personale (self-service per l'utente autenticato) ---
+@app.get("/api/profilo")
+def profilo(request: Request):
+    """Dati del proprio account: identità, cliente, abbonamento e stato
+    dell'accesso esterno. Non richiede abbonamento attivo (visualizzazione)."""
+    user = _request_user(request)
+    if not user or user == "anonimo":
+        raise HTTPException(status_code=403, detail="utenza non associata a un cliente")
+    try:
+        righe = run_query(
+            f"SELECT cu.identita, cu.cliente_id, c.nome AS cliente_nome, "
+            f"c.stato AS cliente_stato, "
+            f"c.nome_persona, c.cognome, c.email_personale, "
+            f"c.telefono, c.indirizzo, "
+            f"(cu.password_hash IS NOT NULL) AS accesso_esterno, "
+            f"a.piano_id, CAST(a.valido_dal AS STRING) AS valido_dal, "
+            f"CAST(a.valido_al AS STRING) AS valido_al, a.stato AS stato_abb "
+            f"FROM {CONFIG_SCHEMA}.clienti_utenti cu "
+            f"LEFT JOIN {CONFIG_SCHEMA}.clienti c ON c.cliente_id = cu.cliente_id "
+            f"LEFT JOIN {CONFIG_SCHEMA}.abbonamenti a "
+            f"  ON a.cliente_id = cu.cliente_id AND a.stato = 'attivo' "
+            f"  AND current_date() BETWEEN a.valido_dal AND a.valido_al "
+            f"WHERE LOWER(cu.identita) = '{_esc_sql(user)}'"
+        )
+    except Exception as exc:
+        raise _internal_error("Errore lettura profilo", exc)
+    if not righe:
+        raise HTTPException(status_code=404, detail="utenza non trovata")
+    r = righe[0]
+    return {
+        "utente": user,
+        "cliente_id": r.get("cliente_id"),
+        "cliente_nome": r.get("cliente_nome"),
+        "cliente_stato": r.get("cliente_stato"),
+        "nome_persona": r.get("nome_persona"),
+        "cognome": r.get("cognome"),
+        "email_personale": r.get("email_personale"),
+        "telefono": r.get("telefono"),
+        "indirizzo": r.get("indirizzo"),
+        "accesso_esterno": bool(r.get("accesso_esterno")),
+        "piano_id": r.get("piano_id"),
+        "valido_dal": r.get("valido_dal"),
+        "valido_al": r.get("valido_al"),
+        "stato_abb": r.get("stato_abb"),
+        "user_auth": APP_USER_AUTH,
+    }
+
+
+@app.post("/api/profilo/password")
+def profilo_password(request: Request, payload: dict[str, Any]):
+    """Cambia la PROPRIA password di accesso esterno. Se una password esiste
+    già, quella attuale è obbligatoria (verifica PBKDF2); se non esiste è il
+    primo imposito (es. da piattaforma, per abilitare l'accesso esterno).
+    Al cambio: cache identità forzata, sessioni/impersonazioni dell'utente
+    invalidate; la sessione corrente viene riemessa col nuovo fingerprint."""
+    user = _request_user(request)
+    if not user or user == "anonimo":
+        raise HTTPException(status_code=403, detail="utenza non associata a un cliente")
+    attuale = str(payload.get("password_attuale") or "")
+    nuova = str(payload.get("password_nuova") or "")
+    if len(nuova) < 8:
+        raise HTTPException(
+            status_code=400, detail="nuova password troppo corta: minimo 8 caratteri"
+        )
+    if len(nuova) > 128:
+        raise HTTPException(status_code=400, detail="nuova password troppo lunga")
+    try:
+        righe = run_query(
+            f"SELECT identita, password_hash, bloccato_at "
+            f"FROM {CONFIG_SCHEMA}.clienti_utenti "
+            f"WHERE LOWER(identita) = '{_esc_sql(user)}'"
+        )
+    except Exception as exc:
+        raise _internal_error("Errore lettura profilo", exc)
+    if not righe:
+        raise HTTPException(status_code=404, detail="utenza non trovata")
+    if righe[0].get("bloccato_at"):
+        raise HTTPException(
+            status_code=403, detail="account sospeso dall'amministrazione"
+        )
+    stored = righe[0].get("password_hash")
+    if stored and not _verify_password(attuale, stored):
+        time.sleep(0.3)  # freno ai tentativi (oltre al costo PBKDF2)
+        logger.warning("Cambio password profilo fallito (attuale errata): '%s'", user)
+        raise HTTPException(status_code=401, detail="password attuale non corretta")
+    h = _hash_password(nuova)
+    try:
+        run_query(
+            f"UPDATE {CONFIG_SCHEMA}.clienti_utenti "
+            f"SET password_hash = '{_esc_sql(h)}' "
+            f"WHERE LOWER(identita) = '{_esc_sql(user)}'"
+        )
+    except Exception as exc:
+        raise _internal_error("Errore aggiornamento password", exc)
+    # cache identità forzata al refill; le sessioni/impersonazioni legate al
+    # vecchio hash muoiono da sole (fingerprint cambiato)
+    _user_cache["ts"] = 0.0
+    logger.info("Password profilo aggiornata: utente '%s'", user)
+    resp = JSONResponse({"ok": True, "utente": user})
+    # in modalità login: riemette la sessione corrente col nuovo fingerprint,
+    # così l'utente resta connesso (le ALTRRE sessioni cadono)
+    if APP_USER_AUTH:
+        resp.set_cookie(
+            _SESSION_COOKIE,
+            _session_token(user, _hash_fingerprint(h)),
+            max_age=_SESSION_TTL,
+            httponly=True,
+            samesite="lax",
+            secure=_is_secure_request(request),
+            path="/",
+        )
+    return resp
+
+
+@app.post("/api/profilo/contatti")
+def profilo_contatti(request: Request, payload: dict[str, Any]):
+    """Aggiorna i dati personali del PROPRIO cliente: nome, cognome, email
+    personale, telefono, indirizzo di residenza. Campo vuoto = cancella il
+    valore (NULL). Ogni modifica è tracciata su clienti (aggiornato_at/da)."""
+    user = _request_user(request)
+    if not user or user == "anonimo":
+        raise HTTPException(status_code=403, detail="utenza non associata a un cliente")
+    campi = ("nome_persona", "cognome", "email_personale", "telefono", "indirizzo")
+    valori: dict[str, str] = {}
+    for campo in campi:
+        v = str(payload.get(campo) or "").strip()
+        if len(v) > 160:
+            raise HTTPException(
+                status_code=400, detail=f"{campo}: valore troppo lungo (max 160)"
+            )
+        valori[campo] = v
+    try:
+        righe = run_query(
+            f"SELECT cliente_id, bloccato_at FROM {CONFIG_SCHEMA}.clienti_utenti "
+            f"WHERE LOWER(identita) = '{_esc_sql(user)}'"
+        )
+    except Exception as exc:
+        raise _internal_error("Errore lettura profilo", exc)
+    if not righe:
+        raise HTTPException(status_code=404, detail="utenza non trovata")
+    if righe[0].get("bloccato_at"):
+        raise HTTPException(
+            status_code=403, detail="account sospeso dall'amministrazione"
+        )
+    cliente_id = righe[0]["cliente_id"]
+    sets = ", ".join(
+        f"{c} = NULLIF('{_esc_sql(v)}', '')" for c, v in valori.items()
+    )
+    try:
+        run_query(
+            f"UPDATE {CONFIG_SCHEMA}.clienti "
+            f"SET {sets}, aggiornato_at = current_timestamp(), "
+            f"aggiornato_da = '{_esc_sql(user)}' "
+            f"WHERE cliente_id = '{_esc_sql(cliente_id)}'"
+        )
+    except Exception as exc:
+        raise _internal_error("Errore aggiornamento dati personali", exc)
+    logger.info(
+        "Dati personali aggiornati: utente '%s' cliente '%s'", user, cliente_id
+    )
+    return {"ok": True, "cliente_id": cliente_id, **valori}
+
+
+# --- Stato abbonamento (popup di blocco se scaduto) ---
+@app.get("/api/abbonamento")
+def abbonamento_stato(request: Request):
+    """Stato dell'abbonamento del cliente dell'utente: usato dalla UI per
+    bloccare l'app con un popup quando è scaduto/non attivo. Consultabile
+    anche SENZA abbonamento attivo (altrimenti non si vedrebbe lo stato)."""
+    user = _request_user(request)
+    if not user or user == "anonimo":
+        raise HTTPException(status_code=403, detail="utenza non associata a un cliente")
+    try:
+        righe = run_query(
+            f"SELECT a.piano_id, CAST(a.valido_dal AS STRING) AS valido_dal, "
+            f"CAST(a.valido_al AS STRING) AS valido_al, a.stato, "
+            f"(a.stato = 'attivo' AND current_date() BETWEEN a.valido_dal "
+            f"AND a.valido_al) AS attivo, "
+            f"(current_date() > a.valido_al) AS scaduto, cu.bloccato_at "
+            f"FROM {CONFIG_SCHEMA}.clienti_utenti cu "
+            f"JOIN {CONFIG_SCHEMA}.clienti c ON c.cliente_id = cu.cliente_id "
+            f"JOIN {CONFIG_SCHEMA}.abbonamenti a ON a.cliente_id = cu.cliente_id "
+            f"WHERE LOWER(cu.identita) = '{_esc_sql(user)}' "
+            f"ORDER BY attivo DESC, valido_al DESC"
+        )
+    except Exception as exc:
+        raise _internal_error("Errore lettura abbonamento", exc)
+    if not righe:
+        return {
+            "attivo": False,
+            "scaduto": False,
+            "motivo": "nessun_abbonamento",
+            "piano_id": None,
+            "valido_dal": None,
+            "valido_al": None,
+            "stato": None,
+            "user_auth": APP_USER_AUTH,
+        }
+    a = righe[0]
+    if a.get("bloccato_at"):
+        return {
+            "attivo": False,
+            "scaduto": False,
+            "motivo": "account_bloccato",
+            "piano_id": a.get("piano_id"),
+            "valido_dal": a.get("valido_dal"),
+            "valido_al": a.get("valido_al"),
+            "stato": a.get("stato"),
+            "user_auth": APP_USER_AUTH,
+        }
+    attivo = bool(a.get("attivo"))
+    scaduto = bool(a.get("scaduto"))
+    if attivo:
+        motivo = None
+    elif scaduto:
+        motivo = "scaduto"
+    elif str(a.get("stato") or "").lower() != "attivo":
+        motivo = "sospeso"
+    else:
+        motivo = "non_iniziato"
+    return {
+        "attivo": attivo,
+        "scaduto": scaduto,
+        "motivo": motivo,
+        "piano_id": a.get("piano_id"),
+        "valido_dal": a.get("valido_dal"),
+        "valido_al": a.get("valido_al"),
+        "stato": a.get("stato"),
+        "user_auth": APP_USER_AUTH,
     }
 
 

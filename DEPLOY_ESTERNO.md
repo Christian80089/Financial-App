@@ -22,7 +22,6 @@ SQL warehouse via statement execution API.
 | `BOLLETTE_WAREHOUSE_ID` | `016183e324fb1289` | Serverless Starter Warehouse (evita la list-warehouse all'avvio) |
 | `BOLLETTE_CONFIG_SCHEMA` | `workspace.config` | Schema con le tabelle multi-cliente (clienti, clienti_utenti, abbonamenti, fonti_cliente): è da qui che `_ctx_cliente` risolve il `uc_catalog` del cliente e i nomi delle tabelle cur a ogni richiesta |
 | `BOLLETTE_STAGING_SCHEMA` | `workspace.staging` | Schema di staging: revisioni_documenti, pagamenti_documenti, volume uploads |
-| `BOLLETTE_CATALOG` | *(opzionale)* | Solo default del bootstrap e modalità `local` (DuckDB): in modalità `databricks` il catalog dati reale è per cliente, risolto da `_ctx_cliente` (main.py) — non impostarlo |
 | `APP_USER_AUTH` | `table` | Login per-utente: credenziali verificate su `workspace.config.clienti_utenti.password_hash` (hash PBKDF2). L'identità autenticata decide il cliente: ogni utente vede solo i dati del proprio cliente. Da usare SENZA o accanto a `APP_USERNAME`/`APP_PASSWORD` (account ops) |
 | `APP_USERNAME` / `APP_PASSWORD` | credenziali a scelta | Account ops condiviso (Basic auth su tutte le rotte, statici inclusi). Fuori da Databricks Apps serve almeno questo OPPURE `APP_USER_AUTH=table` con password impostate: altrimenti l'app è pubblica. Con più clienti attivi l'account ops riceve 403 (identità anonima) |
 
@@ -69,9 +68,53 @@ separate da virgola, es. `christiandelprete01@gmail.com`) abilita il
 pulsante 👥 Utenti in fondo alla sidebar (visibile solo a chi è in lista,
 verificato dal backend a ogni chiamata). Consente di generare password
 casuali (mostrate una sola volta, con copia negli appunti) o impostarne una
-scegliuta (min 8 caratteri) per ogni account in `clienti_utenti`; le sessioni
-attive di quell'utente sono invalidate subito. Senza `APP_ADMINS` la sezione
-è disattivata (403 fail-closed per tutti).
+scelta (min 8 caratteri) per ogni account in `clienti_utenti`; le sessioni
+attive di quell'utente sono invalidate subito. La sezione include anche
+**➕ Nuovo utente** (`POST /api/admin/utenti`: email + cliente attivo +
+password facoltativa, vuota = generata una volta) e **🗑️ Elimina**
+(`POST /api/admin/utenti/delete`: conferma inline; l'admin non può eliminare
+il proprio account; i dati del cliente restano intatti). **🚫 Blocca /
+✅ Sblocca** (`POST /api/admin/utenti/blocca`: sospende l'accesso all'app
+dell'utente — login rifiutato, popup di blocco, 403 sulle API dati — senza
+toccare la password, così lo sblocco ripristina l'accesso senza nuove
+credenziali; colonne `clienti_utenti.bloccato_at`/`bloccato_da`). La sezione
+**🏦 Clienti e piani** gestisce piano e accesso per cliente: **📅 Rinnova**
+(`POST /api/admin/abbonamenti` azione `rinnova`: nuova scadenza + piano
+facoltativo, crea l'abbonamento se assente; `sospendi`/`riattiva` cambiano
+lo stato) e **🚫/✅ cliente** (`POST /api/admin/clienti/stato`: sospende /
+riattiva l'intero cliente). Effetto immediato (cache ctx invalidata).
+Senza `APP_ADMINS` la sezione è disattivata (403 fail-closed per tutti).
+
+**Impersonazione (accesso assistito, "login as user")** (14/12/2026): le
+password NON sono mai mostrate in chiaro (hash irreversibile per
+costruzione). L'admin apre una sessione "come utente" con «🕵️ Accedi come»
+nella sezione Utenti: cookie dedicato `app_impersona` (firmato, 4 ore,
+legato all'hash dell'utente: una rotazione della password invalida anche
+l'impersonazione), la sessione admin resta attiva. Banner blu sempre visibile
+durante l'accesso assistito, con «Termina». Ogni inizio/fine è loggato
+(`IMPERSONAZIONE avviata/terminata`). Questo è il pattern standard di
+supporto (Zendesk, Intercom, GitHub staff), alternativo al reset della
+password dell'utente.
+
+**Profilo personale (self-service)** (14/12/2026): pulsante 👤 Profilo in
+sidebar (visibile a ogni utenza mappata su un cliente). `GET /api/profilo`
+mostra identità, cliente, piano/validità abbonamento e stato accesso
+esterno (nessun abbonamento richiesto); `POST /api/profilo/password` cambia
+la PROPRIA password ({password_attuale, password_nuova}): l'attuale è
+obbligatoria se già esiste (verifica PBKDF2 + freno 0,3s), altrimenti è il
+primo imposito (utente da piattaforma che abilita l'accesso esterno). Al
+cambio: cache identità forzata, le ALTR E sessioni/impersonazioni cadono,
+mentre la sessione corrente viene riemessa col nuovo fingerprint. Include
+pulsante Esci (logout).
+
+**Dati personali dei clienti** (14/12/2026): colonne aggiunte a
+`workspace.config.clienti`: `nome_persona`, `cognome`, `email_personale`,
+`telefono`, `indirizzo` (tutte STRING nullable; `nome` resta il nome
+"commerciale" del cliente). Visibili nel Profilo (sezione "Dati personali",
+modificabile in self-service via `POST /api/profilo/contatti`: campo vuoto =
+NULL, max 160 caratteri, aggiornato_at/aggiornato_da tracciati) e nel
+pannello 👥 Utenti admin (colonna con nome/cognome, email, telefono,
+indirizzo, in sola lettura).
 
 ### 2. Secret OAuth M2M del service principal (una tantum)
 

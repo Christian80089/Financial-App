@@ -5631,6 +5631,386 @@ function RevisionPanel({
   )
 }
 
+// Campo password moderno con toggle occhio: mostra/nasconde il valore in
+// chiaro temporaneamente (stessa UX della pagina di login).
+function PasswordToggleInput(props: {
+  value: string
+  onChange: (v: string) => void
+  show: boolean
+  onToggle: () => void
+  placeholder?: string
+  autoComplete?: string
+}) {
+  return (
+    <div className="pwd-field">
+      <input
+        className="profilo-input"
+        type={props.show ? 'text' : 'password'}
+        value={props.value}
+        onChange={(e) => props.onChange(e.target.value)}
+        placeholder={props.placeholder}
+        autoComplete={props.autoComplete ?? 'off'}
+      />
+      <button
+        type="button"
+        className={`pwd-toggle${props.show ? ' on' : ''}`}
+        onClick={props.onToggle}
+        title={props.show ? 'Nascondi password' : 'Mostra password in chiaro'}
+        aria-label={props.show ? 'Nascondi password' : 'Mostra password in chiaro'}
+      >
+        {props.show ? '🙈' : '👁'}
+      </button>
+    </div>
+  )
+}
+
+// Profilo personale (self-service): dati del proprio account e cambio
+// della propria password di accesso esterno (con verifica dell'attuale).
+interface ProfiloInfo {
+  utente: string
+  cliente_id?: string | null
+  cliente_nome?: string | null
+  cliente_stato?: string | null
+  accesso_esterno?: boolean | number | null
+  piano_id?: string | null
+  valido_dal?: string | null
+  valido_al?: string | null
+  stato_abb?: string | null
+  user_auth?: boolean
+  nome_persona?: string | null
+  cognome?: string | null
+  email_personale?: string | null
+  telefono?: string | null
+  indirizzo?: string | null
+}
+
+function ProfiloPanel({ onClose }: { onClose: () => void }) {
+  const [info, setInfo] = useState<ProfiloInfo | null>(null)
+  const [errore, setErrore] = useState<string | null>(null)
+  const [msg, setMsg] = useState<string | null>(null)
+  const [attuale, setAttuale] = useState('')
+  const [nuova, setNuova] = useState('')
+  const [conferma, setConferma] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [contatti, setContatti] = useState<Record<string, string>>({})
+  const [pwdShow, setPwdShow] = useState<Record<string, boolean>>({})
+
+  useEffect(() => {
+    setErrore(null)
+    fetch('/api/profilo')
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`API error ${r.status}`))))
+      .then((j: ProfiloInfo) => setInfo(j))
+      .catch(() => setErrore('profilo non raggiungibile'))
+  }, [])
+
+  // precompila il form dei dati personali quando arriva il profilo
+  useEffect(() => {
+    if (info)
+      setContatti({
+        nome_persona: info.nome_persona ?? '',
+        cognome: info.cognome ?? '',
+        email_personale: info.email_personale ?? '',
+        telefono: info.telefono ?? '',
+        indirizzo: info.indirizzo ?? '',
+      })
+  }, [info])
+
+  const cambiaPassword = async () => {
+    setBusy(true)
+    setErrore(null)
+    setMsg(null)
+    try {
+      const r = await fetch('/api/profilo/password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password_attuale: attuale, password_nuova: nuova }),
+      })
+      const j: { ok?: boolean; detail?: string } = await r.json().catch(() => ({}))
+      if (!r.ok) {
+        setErrore(j.detail ?? `errore ${r.status}`)
+        return
+      }
+      setMsg('✅ Password aggiornata: le altre sessioni sono state disconnesse')
+      setAttuale('')
+      setNuova('')
+      setConferma('')
+      setInfo((i) => (i ? { ...i, accesso_esterno: true } : i))
+    } catch {
+      setErrore('errore di rete')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const salvaContatti = async () => {
+    setBusy(true)
+    setErrore(null)
+    setMsg(null)
+    try {
+      const r = await fetch('/api/profilo/contatti', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(contatti),
+      })
+      const j: { ok?: boolean; detail?: string } = await r.json().catch(() => ({}))
+      if (!r.ok) {
+        setErrore(j.detail ?? `errore ${r.status}`)
+        return
+      }
+      setInfo((i) => (i ? { ...i, ...contatti } : i))
+      setMsg('✅ Dati personali aggiornati')
+    } catch {
+      setErrore('errore di rete')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const esci = async () => {
+    try {
+      await fetch('/api/logout', { method: 'POST' })
+    } catch {
+      /* il redirect gestisce tutto */
+    }
+    window.location.assign('/login')
+  }
+
+  const nuovaOk = nuova.length >= 8 && nuova === conferma
+  const primaPassword = !info?.accesso_esterno
+  const nomeMostrato =
+    info?.nome_persona || info?.cognome
+      ? `${info?.nome_persona ?? ''} ${info?.cognome ?? ''}`.trim()
+      : info?.utente ?? ''
+  const iniziali = (nomeMostrato || '?')
+    .split(/\s+/)
+    .map((p) => p[0])
+    .filter(Boolean)
+    .slice(0, 2)
+    .join('')
+    .toUpperCase()
+
+  return (
+    <div className="etl-overlay" onClick={onClose}>
+      <div className="etl-modal" onClick={(e) => e.stopPropagation()}>
+        <div className="etl-head">
+          <h2>👤 Profilo</h2>
+          <button className="etl-close" onClick={onClose}>✕</button>
+        </div>
+
+        {errore && !info && (
+          <div className="etl-section">
+            <p className="etl-msg etl-err">{errore}</p>
+          </div>
+        )}
+
+        {!info ? (
+          <div className="etl-section">
+            <p className="etl-msg">Caricamento…</p>
+          </div>
+        ) : (
+          <>
+            <div className="profilo-hero">
+              <div className="profilo-avatar">{iniziali || '👤'}</div>
+              <div>
+                <div className="profilo-hero-name">{nomeMostrato}</div>
+                <div className="profilo-hero-sub">
+                  {info.cliente_nome || info.cliente_id}
+                  {info.piano_id ? ` · piano ${info.piano_id}` : ''}
+                </div>
+              </div>
+            </div>
+
+            {errore && info && <p className="etl-msg etl-err">{errore}</p>}
+            {msg && <p className="etl-msg">{msg}</p>}
+
+            <div className="etl-section">
+              <h3>Account</h3>
+              <div className="profilo-info">
+                <div className="profilo-info-row">
+                  <span className="k">Email / utenza</span>
+                  <span className="v wrap">{info.utente}</span>
+                </div>
+                <div className="profilo-info-row">
+                  <span className="k">Cliente</span>
+                  <span className="v">
+                    {info.cliente_nome || info.cliente_id}
+                    {info.cliente_stato && info.cliente_stato !== 'attivo'
+                      ? ` (${info.cliente_stato})`
+                      : ''}
+                  </span>
+                </div>
+                <div className="profilo-info-row">
+                  <span className="k">Piano</span>
+                  <span className="v">
+                    {info.piano_id
+                      ? `${info.piano_id}${
+                          info.valido_dal && info.valido_al
+                            ? ` · valido ${info.valido_dal} → ${info.valido_al}`
+                            : ''
+                        }`
+                      : 'nessun abbonamento attivo'}
+                  </span>
+                </div>
+                <div className="profilo-info-row">
+                  <span className="k">Accesso esterno</span>
+                  <span className="v">
+                    <span className={`profilo-chip${info.accesso_esterno ? ' on' : ''}`}>
+                      {info.accesso_esterno ? '✅ password impostata' : '— nessuna password'}
+                    </span>
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <div className="etl-section">
+              <h3>Dati personali</h3>
+              <p className="etl-hint">
+                Nome, cognome e recapiti del cliente (usati per la gestione
+                dell'account e per il supporto). Campo vuoto = cancella il valore.
+              </p>
+              <div className="profilo-grid">
+                <label className="profilo-field">
+                  <span className="profilo-label">Nome</span>
+                  <input
+                    className="profilo-input"
+                    type="text"
+                    value={contatti.nome_persona ?? ''}
+                    onChange={(e) => setContatti((c) => ({ ...c, nome_persona: e.target.value }))}
+                    autoComplete="given-name"
+                  />
+                </label>
+                <label className="profilo-field">
+                  <span className="profilo-label">Cognome</span>
+                  <input
+                    className="profilo-input"
+                    type="text"
+                    value={contatti.cognome ?? ''}
+                    onChange={(e) => setContatti((c) => ({ ...c, cognome: e.target.value }))}
+                    autoComplete="family-name"
+                  />
+                </label>
+                <label className="profilo-field">
+                  <span className="profilo-label">Email personale</span>
+                  <input
+                    className="profilo-input"
+                    type="email"
+                    value={contatti.email_personale ?? ''}
+                    onChange={(e) => setContatti((c) => ({ ...c, email_personale: e.target.value }))}
+                    autoComplete="email"
+                  />
+                </label>
+                <label className="profilo-field">
+                  <span className="profilo-label">Telefono</span>
+                  <input
+                    className="profilo-input"
+                    type="tel"
+                    value={contatti.telefono ?? ''}
+                    onChange={(e) => setContatti((c) => ({ ...c, telefono: e.target.value }))}
+                    autoComplete="tel"
+                  />
+                </label>
+                <label className="profilo-field full">
+                  <span className="profilo-label">Indirizzo di residenza</span>
+                  <input
+                    className="profilo-input"
+                    type="text"
+                    value={contatti.indirizzo ?? ''}
+                    onChange={(e) => setContatti((c) => ({ ...c, indirizzo: e.target.value }))}
+                    autoComplete="street-address"
+                  />
+                </label>
+                <button
+                  className="profilo-save full"
+                  disabled={busy}
+                  onClick={() => void salvaContatti()}
+                >
+                  {busy ? '⏳ Salvataggio…' : '💾 Salva dati personali'}
+                </button>
+              </div>
+            </div>
+
+            <div className="etl-section">
+              <h3>{primaPassword ? 'Imposta password di accesso esterno' : 'Cambia password'}</h3>
+              <p className="etl-hint">
+                {primaPassword
+                  ? 'Non hai ancora una password per il login esterno: impostala qui per accedere anche dall’hosting esterno.'
+                  : 'La nuova password sostituisce l’attuale e disconnette le altre sessioni; questa resta attiva.'}
+              </p>
+              <div className="profilo-grid">
+                {!primaPassword && (
+                  <label className="profilo-field full">
+                    <span className="profilo-label">Password attuale</span>
+                    <PasswordToggleInput
+                      value={attuale}
+                      onChange={setAttuale}
+                      show={pwdShow.attuale ?? false}
+                      onToggle={() =>
+                        setPwdShow((s) => ({ ...s, attuale: !(s.attuale ?? false) }))
+                      }
+                      autoComplete="current-password"
+                    />
+                  </label>
+                )}
+                <label className="profilo-field">
+                  <span className="profilo-label">Nuova password</span>
+                  <PasswordToggleInput
+                    value={nuova}
+                    onChange={setNuova}
+                    show={pwdShow.nuova ?? false}
+                    onToggle={() => setPwdShow((s) => ({ ...s, nuova: !(s.nuova ?? false) }))}
+                    autoComplete="new-password"
+                  />
+                </label>
+                <label className="profilo-field">
+                  <span className="profilo-label">Ripeti la nuova password</span>
+                  <PasswordToggleInput
+                    value={conferma}
+                    onChange={setConferma}
+                    show={pwdShow.conferma ?? false}
+                    onToggle={() =>
+                      setPwdShow((s) => ({ ...s, conferma: !(s.conferma ?? false) }))
+                    }
+                    autoComplete="new-password"
+                  />
+                </label>
+                {nuova.length > 0 && (
+                  <div className="profilo-checks full">
+                    <span className={nuova.length >= 8 ? 'ok' : ''}>
+                      {nuova.length >= 8 ? '✅' : '⬜'} almeno 8 caratteri
+                    </span>
+                    <span className={conferma.length > 0 && nuova === conferma ? 'ok' : ''}>
+                      {conferma.length > 0 && nuova === conferma ? '✅' : '⬜'} le password coincidono
+                    </span>
+                  </div>
+                )}
+                <button
+                  className="profilo-save full"
+                  disabled={busy || !nuovaOk}
+                  onClick={() => void cambiaPassword()}
+                >
+                  {busy ? '⏳ Salvataggio…' : '🔑 Salva password'}
+                </button>
+              </div>
+            </div>
+
+            {info.user_auth && (
+              <div className="etl-section">
+                <h3>Sessione</h3>
+                <p className="etl-hint">
+                  Disconnette l’utente su questo browser (login esterno).
+                </p>
+                <button className="profilo-logout" onClick={() => void esci()}>
+                  Esci (logout)
+                </button>
+              </div>
+            )}
+          </>
+        )}
+      </div>
+    </div>
+  )
+}
+
 // Sezione admin (visibile solo se l'identità è in APP_ADMINS, lato backend):
 // elenco degli account dei clienti con generazione (password casuale
 // mostrata UNA volta) e modifica della password di accesso esterno.
@@ -5638,7 +6018,37 @@ interface UtenteAdmin {
   identita: string
   cliente_id: string
   cliente_nome?: string | null
+  nome_persona?: string | null
+  cognome?: string | null
+  email_personale?: string | null
+  telefono?: string | null
+  indirizzo?: string | null
   accesso_esterno?: boolean | number | null
+  piano_id?: string | null
+  valido_dal?: string | null
+  valido_al?: string | null
+  stato_abb?: string | null
+  abbonamento_attivo?: boolean | number | null
+  bloccato?: boolean | number | null
+  bloccato_il?: string | null
+  bloccato_da?: string | null
+}
+
+interface ClienteAdmin {
+  cliente_id: string
+  nome?: string | null
+  stato?: string | null
+  piano_id?: string | null
+  valido_dal?: string | null
+  valido_al?: string | null
+  stato_abb?: string | null
+  abbonamento_attivo?: boolean | number | null
+}
+
+interface PianoAdmin {
+  piano_id: string
+  nome?: string | null
+  attivo?: boolean | number | null
 }
 
 function AdminUtentiPanel({ onClose }: { onClose: () => void }) {
@@ -5648,13 +6058,41 @@ function AdminUtentiPanel({ onClose }: { onClose: () => void }) {
   const [newPwd, setNewPwd] = useState<Record<string, string>>({})
   const [msg, setMsg] = useState<string | null>(null)
   const [generata, setGenerata] = useState<{ identita: string; password: string } | null>(null)
+  const [clienti, setClienti] = useState<ClienteAdmin[]>([])
+  const [me, setMe] = useState<string | null>(null)
+  const [nuovoEmail, setNuovoEmail] = useState('')
+  const [nuovoCliente, setNuovoCliente] = useState('')
+  const [nuovaPwd, setNuovaPwd] = useState('')
+  const [confermaElimina, setConfermaElimina] = useState<string | null>(null)
+  const [showPwd, setShowPwd] = useState<Record<string, boolean>>({})
+  const [showNuovaPwd, setShowNuovaPwd] = useState(false)
+  const [piani, setPiani] = useState<PianoAdmin[]>([])
+  const [rinnovoAperto, setRinnovoAperto] = useState<string | null>(null)
+  const [rinnovoAl, setRinnovoAl] = useState<Record<string, string>>({})
+  const [rinnovoPiano, setRinnovoPiano] = useState<Record<string, string>>({})
 
-  useEffect(() => {
+  const ricarica = () => {
     setErrore(null)
     fetch('/api/admin/utenti')
       .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`API error ${r.status}`))))
-      .then((j: { righe?: UtenteAdmin[] }) => setRighe(j.righe ?? []))
+      .then(
+        (j: {
+          righe?: UtenteAdmin[]
+          clienti?: ClienteAdmin[]
+          piani?: PianoAdmin[]
+          me?: string | null
+        }) => {
+          setRighe(j.righe ?? [])
+          setClienti(j.clienti ?? [])
+          setPiani(j.piani ?? [])
+          setMe(j.me ?? null)
+        },
+      )
       .catch(() => setErrore('elenco utenti non raggiungibile'))
+  }
+
+  useEffect(() => {
+    ricarica()
   }, [])
 
   const salva = async (identita: string, password: string | null) => {
@@ -5696,6 +6134,181 @@ function AdminUtentiPanel({ onClose }: { onClose: () => void }) {
     }
   }
 
+  const impersona = async (identita: string) => {
+    setBusy(identita)
+    setErrore(null)
+    setMsg(null)
+    setGenerata(null)
+    try {
+      const r = await fetch('/api/admin/impersona', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identita }),
+      })
+      const j: { ok?: boolean; detail?: string } = await r.json().catch(() => ({}))
+      if (!r.ok) {
+        setErrore(j.detail ?? `errore ${r.status}`)
+        return
+      }
+      // ricarica l'app: da qui si naviga come l'utente assistito
+      window.location.assign('/')
+    } catch {
+      setErrore('errore di rete')
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const creaUtente = async () => {
+    setBusy('nuovo')
+    setErrore(null)
+    setMsg(null)
+    setGenerata(null)
+    try {
+      const r = await fetch('/api/admin/utenti', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          identita: nuovoEmail.trim(),
+          cliente_id: nuovoCliente,
+          password: nuovaPwd.trim() || null,
+        }),
+      })
+      const j: { ok?: boolean; generata?: boolean; password?: string | null; detail?: string } =
+        await r.json().catch(() => ({}))
+      if (!r.ok) {
+        setErrore(j.detail ?? `errore ${r.status}`)
+        return
+      }
+      if (j.generata && j.password) {
+        setGenerata({ identita: nuovoEmail.trim(), password: j.password })
+      } else {
+        setMsg(`✅ Utente ${nuovoEmail.trim()} creato`)
+      }
+      setNuovoEmail('')
+      setNuovaPwd('')
+      ricarica()
+    } catch {
+      setErrore('errore di rete')
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const elimina = async (identita: string) => {
+    setBusy(identita)
+    setErrore(null)
+    setMsg(null)
+    setConfermaElimina(null)
+    try {
+      const r = await fetch('/api/admin/utenti/delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identita }),
+      })
+      const j: { ok?: boolean; detail?: string } = await r.json().catch(() => ({}))
+      if (!r.ok) {
+        setErrore(j.detail ?? `errore ${r.status}`)
+        return
+      }
+      setMsg(`🗑️ Utente ${identita} eliminato`)
+      ricarica()
+    } catch {
+      setErrore('errore di rete')
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const bloccaUtente = async (identita: string, bloccato: boolean) => {
+    setBusy(identita)
+    setErrore(null)
+    setMsg(null)
+    setGenerata(null)
+    try {
+      const r = await fetch('/api/admin/utenti/blocca', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identita, bloccato }),
+      })
+      const j: { ok?: boolean; detail?: string } = await r.json().catch(() => ({}))
+      if (!r.ok) {
+        setErrore(j.detail ?? `errore ${r.status}`)
+        return
+      }
+      setMsg(
+        bloccato
+          ? `🚫 Account ${identita} sospeso`
+          : `✅ Account ${identita} riattivato`,
+      )
+      ricarica()
+    } catch {
+      setErrore('errore di rete')
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  // Azioni per cliente: rinnovo piano, sospendi/riattiva abbonamento e
+  // sospendi/riattiva l'intero cliente (gestione accesso all'app).
+  const azioneCliente = async (
+    cliente_id: string,
+    azione: 'rinnova' | 'sospendi' | 'riattiva' | 'cliente_attiva' | 'cliente_sospende',
+    valido_al?: string,
+    piano_id?: string,
+  ) => {
+    const k = `${cliente_id}:${azione}`
+    setBusy(k)
+    setErrore(null)
+    setMsg(null)
+    setGenerata(null)
+    try {
+      const url =
+        azione === 'cliente_attiva' || azione === 'cliente_sospende'
+          ? '/api/admin/clienti/stato'
+          : '/api/admin/abbonamenti'
+      const body: Record<string, string> =
+        azione === 'cliente_attiva' || azione === 'cliente_sospende'
+          ? {
+              cliente_id,
+              stato: azione === 'cliente_attiva' ? 'attivo' : 'sospeso',
+            }
+          : {
+              cliente_id,
+              azione,
+              ...(azione === 'rinnova' ? { valido_al: valido_al ?? '' } : {}),
+              ...(azione === 'rinnova' && piano_id ? { piano_id } : {}),
+            }
+      const r = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+      const j: { ok?: boolean; detail?: string } = await r.json().catch(() => ({}))
+      if (!r.ok) {
+        setErrore(j.detail ?? `errore ${r.status}`)
+        return
+      }
+      setMsg(
+        azione === 'rinnova'
+          ? `📅 Piano del cliente ${cliente_id} rinnovato fino al ${valido_al}`
+          : azione === 'sospendi'
+            ? `⏸️ Abbonamento del cliente ${cliente_id} sospeso`
+            : azione === 'riattiva'
+              ? `▶️ Abbonamento del cliente ${cliente_id} riattivato`
+              : azione === 'cliente_attiva'
+                ? `✅ Cliente ${cliente_id} riattivato`
+                : `🚫 Cliente ${cliente_id} sospeso`,
+      )
+      setRinnovoAperto(null)
+      ricarica()
+    } catch {
+      setErrore('errore di rete')
+    } finally {
+      setBusy(null)
+    }
+  }
+
   return (
     <div className="etl-overlay" onClick={onClose}>
       <div className="etl-modal" onClick={(e) => e.stopPropagation()}>
@@ -5710,6 +6323,14 @@ function AdminUtentiPanel({ onClose }: { onClose: () => void }) {
             volta; «Salva» imposta quella digitata (minimo 8 caratteri). Le
             sessioni già attive di quell'utente vengono invalidate subito; su
             altri processi la modifica può richiedere fino a 5 minuti.
+            «🕵️ Accedi come» apre una sessione di supporto con i dati di quel
+            cliente, senza usare la password (terminabile dal banner blu).
+            «➕ Nuovo utente» crea un account (password vuota = generata);
+            «🗑️ Elimina» rimuove l'account e il suo accesso (con conferma);
+            «🚫 Blocca / ✅ Sblocca» sospende e riattiva l'accesso all'app di
+            un utente SENZA toccare la password. In «Clienti e piani»
+            l'admin rinnova il piano, sospende/riattiva l'abbonamento e
+            sospende/riattiva l'intero cliente.
           </p>
           {errore && <p className="etl-msg etl-err">{errore}</p>}
           {generata && (
@@ -5722,6 +6343,64 @@ function AdminUtentiPanel({ onClose }: { onClose: () => void }) {
             </div>
           )}
           {msg && <p className="etl-msg">{msg}</p>}
+          <div style={{ border: '1px solid #e5e7eb', borderRadius: 10, padding: 12, margin: '10px 0' }}>
+            <b style={{ fontSize: '0.85rem' }}>➕ Nuovo utente</b>
+            <div
+              style={{
+                display: 'flex',
+                gap: 8,
+                flexWrap: 'wrap',
+                marginTop: 8,
+                alignItems: 'flex-end',
+              }}
+            >
+              <label className="profilo-field" style={{ flex: '1 1 180px' }}>
+                <span className="profilo-label">Email / utenza</span>
+                <input
+                  className="profilo-input"
+                  type="email"
+                  value={nuovoEmail}
+                  onChange={(e) => setNuovoEmail(e.target.value)}
+                  placeholder="nuovo.utente@email.it"
+                  autoComplete="off"
+                />
+              </label>
+              <label className="profilo-field" style={{ flex: '1 1 160px' }}>
+                <span className="profilo-label">Cliente</span>
+                <select
+                  className="profilo-input"
+                  value={nuovoCliente}
+                  onChange={(e) => setNuovoCliente(e.target.value)}
+                >
+                  <option value="">— scegli —</option>
+                  {clienti
+                    .filter((c) => c.stato === 'attivo')
+                    .map((c) => (
+                      <option key={c.cliente_id} value={c.cliente_id}>
+                        {c.nome || c.cliente_id}
+                      </option>
+                    ))}
+                </select>
+              </label>
+              <label className="profilo-field" style={{ flex: '1 1 140px' }}>
+                <span className="profilo-label">Password (opzionale)</span>
+                <PasswordToggleInput
+                  value={nuovaPwd}
+                  onChange={setNuovaPwd}
+                  show={showNuovaPwd}
+                  onToggle={() => setShowNuovaPwd((v) => !v)}
+                  placeholder="vuota = generata"
+                />
+              </label>
+              <button
+                className="profilo-save"
+                disabled={busy === 'nuovo' || !nuovoEmail.trim() || !nuovoCliente}
+                onClick={() => void creaUtente()}
+              >
+                {busy === 'nuovo' ? '⏳' : 'Crea'}
+              </button>
+            </div>
+          </div>
           {righe === null ? (
             <p className="etl-msg">Caricamento…</p>
           ) : righe.length === 0 ? (
@@ -5732,6 +6411,8 @@ function AdminUtentiPanel({ onClose }: { onClose: () => void }) {
                 <tr>
                   <th>Identità</th>
                   <th>Cliente</th>
+                  <th>Abbonamento</th>
+                  <th>Dati personali</th>
                   <th>Accesso esterno</th>
                   <th>Nuova password</th>
                   <th></th>
@@ -5742,18 +6423,69 @@ function AdminUtentiPanel({ onClose }: { onClose: () => void }) {
                   const pwd = (newPwd[u.identita] ?? '').trim()
                   return (
                     <tr key={u.identita}>
-                      <td className="wrap">{u.identita}</td>
+                      <td className="wrap">
+                        {u.identita}
+                        {u.bloccato && (
+                          <span
+                            className="profilo-chip"
+                            title={`Account sospeso dall'amministrazione${u.bloccato_da ? ` da ${u.bloccato_da}` : ''}`}
+                            style={{ marginLeft: 6 }}
+                          >
+                            🚫 sospeso
+                          </span>
+                        )}
+                      </td>
                       <td>{u.cliente_nome || u.cliente_id}</td>
+                      <td>
+                        {u.piano_id ? (
+                          <>
+                            <span
+                              className={`profilo-chip${u.abbonamento_attivo ? ' on' : ''}`}
+                              title={
+                                u.abbonamento_attivo
+                                  ? 'Abbonamento attivo'
+                                  : 'Abbonamento non attivo: l’app di quell’utente è bloccata dal popup'
+                              }
+                            >
+                              {u.abbonamento_attivo ? '✅' : '⛔'} {u.piano_id}
+                            </span>
+                            <div style={{ fontSize: 12, opacity: 0.75, marginTop: 3 }}>
+                              {u.valido_dal} → {u.valido_al}
+                            </div>
+                            {u.stato_abb && u.stato_abb !== 'attivo' && (
+                              <div style={{ fontSize: 12, opacity: 0.75 }}>
+                                stato: {u.stato_abb}
+                              </div>
+                            )}
+                          </>
+                        ) : (
+                          '—'
+                        )}
+                      </td>
+                      <td>
+                        {u.nome_persona || u.cognome
+                          ? `${u.nome_persona ?? ''} ${u.cognome ?? ''}`.trim()
+                          : '—'}
+                        {u.email_personale && (
+                          <div style={{ fontSize: 12, opacity: 0.75 }}>✉️ {u.email_personale}</div>
+                        )}
+                        {u.telefono && (
+                          <div style={{ fontSize: 12, opacity: 0.75 }}>📞 {u.telefono}</div>
+                        )}
+                        {u.indirizzo && (
+                          <div style={{ fontSize: 12, opacity: 0.75 }}>📍 {u.indirizzo}</div>
+                        )}
+                      </td>
                       <td>{u.accesso_esterno ? '✅ attivo' : '— nessuno'}</td>
                       <td>
-                        <input
-                          type="text"
+                        <PasswordToggleInput
                           value={newPwd[u.identita] ?? ''}
-                          onChange={(e) =>
-                            setNewPwd((m) => ({ ...m, [u.identita]: e.target.value }))
+                          onChange={(v) => setNewPwd((m) => ({ ...m, [u.identita]: v }))}
+                          show={showPwd[u.identita] ?? false}
+                          onToggle={() =>
+                            setShowPwd((s) => ({ ...s, [u.identita]: !(s[u.identita] ?? false) }))
                           }
                           placeholder="min 8 caratteri"
-                          autoComplete="off"
                         />
                       </td>
                       <td style={{ whiteSpace: 'nowrap' }}>
@@ -5771,7 +6503,82 @@ function AdminUtentiPanel({ onClose }: { onClose: () => void }) {
                           onClick={() => void salva(u.identita, pwd)}
                         >
                           Salva
-                        </button>
+                        </button>{' '}
+                        <button
+                          className="etl-btn"
+                          disabled={busy === u.identita || !u.accesso_esterno}
+                          onClick={() => void impersona(u.identita)}
+                          title={
+                            u.accesso_esterno
+                              ? 'Apri una sessione di supporto come questo utente (la password non viene usata né mostrata)'
+                              : "Prima impostare una password per questo utente"
+                          }
+                        >
+                          🕵️ Accedi come
+                        </button>{' '}
+                        {me === u.identita ? (
+                          <button
+                            className="etl-btn"
+                            disabled
+                            title="Non puoi bloccare il tuo account"
+                          >
+                            🚫
+                          </button>
+                        ) : u.bloccato ? (
+                          <button
+                            className="etl-btn"
+                            disabled={busy === u.identita}
+                            onClick={() => void bloccaUtente(u.identita, false)}
+                            title="Riattiva l'accesso all'app di questo utente"
+                          >
+                            {busy === u.identita ? '⏳' : '✅ Sblocca'}
+                          </button>
+                        ) : (
+                          <button
+                            className="etl-btn"
+                            disabled={busy === u.identita}
+                            onClick={() => void bloccaUtente(u.identita, true)}
+                            title="Sospende l'accesso all'app di questo utente (login rifiutato, popup di blocco); la password resta invariata"
+                          >
+                            {busy === u.identita ? '⏳' : '🚫 Blocca'}
+                          </button>
+                        )}{' '}
+                        {me === u.identita ? (
+                          <button
+                            className="etl-btn"
+                            disabled
+                            title="Non puoi eliminare il tuo account"
+                          >
+                            🗑️
+                          </button>
+                        ) : confermaElimina === u.identita ? (
+                          <>
+                            <button
+                              className="etl-btn"
+                              disabled={busy === u.identita}
+                              onClick={() => void elimina(u.identita)}
+                              style={{
+                                color: '#b91c1c',
+                                borderColor: '#fca5a5',
+                                background: '#fef2f2',
+                              }}
+                            >
+                              {busy === u.identita ? '⏳' : 'Confermi? Elimina'}
+                            </button>{' '}
+                            <button className="etl-btn" onClick={() => setConfermaElimina(null)}>
+                              Annulla
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            className="etl-btn"
+                            disabled={busy === u.identita}
+                            onClick={() => setConfermaElimina(u.identita)}
+                            title="Elimina questo utente: perde accesso e mappatura (i dati del cliente restano intatti)"
+                          >
+                            🗑️ Elimina
+                          </button>
+                        )}
                       </td>
                     </tr>
                   )
@@ -5779,6 +6586,187 @@ function AdminUtentiPanel({ onClose }: { onClose: () => void }) {
               </tbody>
             </table>
           )}
+          <div style={{ borderTop: '1px solid #e5e7eb', marginTop: 14, paddingTop: 10 }}>
+            <b style={{ fontSize: '0.85rem' }}>🏦 Clienti e piani</b>
+            <p className="etl-hint" style={{ marginTop: 6 }}>
+              Rinnovo e gestione dell'accesso per cliente: «📅 Rinnova» estende
+              la validità del piano e lo riporta attivo; «⏸️/▶️ abb.» sospende o
+              riattiva l'abbonamento (i suoi utenti vedono il popup di blocco);
+              «🚫/✅ cliente» sospende o riattiva l'intero cliente. Le modifiche
+              sono immediate.
+            </p>
+            {clienti.map((c) => {
+              const kSosp = `${c.cliente_id}:sospendi`
+              const kRiatt = `${c.cliente_id}:riattiva`
+              const kRinn = `${c.cliente_id}:rinnova`
+              const kCliS = `${c.cliente_id}:cliente_sospende`
+              const kCliA = `${c.cliente_id}:cliente_attiva`
+              return (
+                <div
+                  key={c.cliente_id}
+                  style={{
+                    border: '1px solid #e5e7eb',
+                    borderRadius: 10,
+                    padding: 12,
+                    margin: '10px 0',
+                  }}
+                >
+                  <div
+                    style={{
+                      display: 'flex',
+                      gap: 8,
+                      flexWrap: 'wrap',
+                      alignItems: 'center',
+                    }}
+                  >
+                    <b>{c.nome || c.cliente_id}</b>
+                    <span
+                      className={`profilo-chip${c.stato === 'attivo' ? ' on' : ''}`}
+                      title={
+                        c.stato === 'attivo'
+                          ? 'Cliente attivo'
+                          : 'Cliente sospeso: nessuno dei suoi utenti può accedere'
+                      }
+                    >
+                      {c.stato === 'attivo' ? '✅ attivo' : '🚫 sospeso'}
+                    </span>
+                    {c.piano_id ? (
+                      <span
+                        className={`profilo-chip${c.abbonamento_attivo ? ' on' : ''}`}
+                        title={
+                          c.abbonamento_attivo
+                            ? 'Abbonamento attivo'
+                            : 'Abbonamento non attivo: i suoi utenti vedono il popup di blocco'
+                        }
+                      >
+                        {c.abbonamento_attivo ? '✅' : '⛔'} {c.piano_id} · {c.valido_dal} →{' '}
+                        {c.valido_al}
+                      </span>
+                    ) : (
+                      <span className="profilo-chip"> Nessun abbonamento </span>
+                    )}
+                    <span style={{ flex: 1 }} />
+                    {rinnovoAperto === c.cliente_id ? (
+                      <button className="etl-btn" onClick={() => setRinnovoAperto(null)}>
+                        Annulla
+                      </button>
+                    ) : (
+                      <button
+                        className="etl-btn"
+                        disabled={busy === kRinn}
+                        onClick={() => {
+                          setRinnovoAperto(c.cliente_id)
+                          setRinnovoAl((m) => ({
+                            ...m,
+                            [c.cliente_id]:
+                              c.valido_al ?? new Date().toISOString().slice(0, 10),
+                          }))
+                          setRinnovoPiano((m) => ({ ...m, [c.cliente_id]: c.piano_id ?? '' }))
+                        }}
+                        title="Estende la validità del piano e lo riporta attivo"
+                      >
+                        📅 Rinnova
+                      </button>
+                    )}{' '}
+                    {c.stato_abb === 'attivo' || c.abbonamento_attivo ? (
+                      <button
+                        className="etl-btn"
+                        disabled={busy === kSosp}
+                        onClick={() => void azioneCliente(c.cliente_id, 'sospendi')}
+                        title="Sospende l'abbonamento: i suoi utenti vedono il popup di blocco"
+                      >
+                        {busy === kSosp ? '⏳' : '⏸️ abb.'}
+                      </button>
+                    ) : (
+                      <button
+                        className="etl-btn"
+                        disabled={busy === kRiatt}
+                        onClick={() => void azioneCliente(c.cliente_id, 'riattiva')}
+                        title="Riattiva l'abbonamento del cliente"
+                      >
+                        {busy === kRiatt ? '⏳' : '▶️ abb.'}
+                      </button>
+                    )}{' '}
+                    {c.stato === 'attivo' ? (
+                      <button
+                        className="etl-btn"
+                        disabled={busy === kCliS}
+                        onClick={() => void azioneCliente(c.cliente_id, 'cliente_sospende')}
+                        title="Sospende l'intero cliente (tutti i suoi utenti)"
+                      >
+                        {busy === kCliS ? '⏳' : '🚫 cliente'}
+                      </button>
+                    ) : (
+                      <button
+                        className="etl-btn"
+                        disabled={busy === kCliA}
+                        onClick={() => void azioneCliente(c.cliente_id, 'cliente_attiva')}
+                        title="Riattiva l'intero cliente"
+                      >
+                        {busy === kCliA ? '⏳' : '✅ cliente'}
+                      </button>
+                    )}
+                  </div>
+                  {rinnovoAperto === c.cliente_id && (
+                    <div
+                      style={{
+                        display: 'flex',
+                        gap: 8,
+                        flexWrap: 'wrap',
+                        marginTop: 10,
+                        alignItems: 'flex-end',
+                      }}
+                    >
+                      <label className="profilo-field" style={{ flex: '0 1 170px' }}>
+                        <span className="profilo-label">Valido fino al</span>
+                        <input
+                          className="profilo-input"
+                          type="date"
+                          value={rinnovoAl[c.cliente_id] ?? ''}
+                          onChange={(e) =>
+                            setRinnovoAl((m) => ({ ...m, [c.cliente_id]: e.target.value }))
+                          }
+                        />
+                      </label>
+                      <label className="profilo-field" style={{ flex: '0 1 220px' }}>
+                        <span className="profilo-label">Piano</span>
+                        <select
+                          className="profilo-input"
+                          value={rinnovoPiano[c.cliente_id] ?? ''}
+                          onChange={(e) =>
+                            setRinnovoPiano((m) => ({ ...m, [c.cliente_id]: e.target.value }))
+                          }
+                        >
+                          <option value="">— invariato —</option>
+                          {piani
+                            .filter((p) => p.attivo === true || p.attivo === 1)
+                            .map((p) => (
+                              <option key={p.piano_id} value={p.piano_id}>
+                                {p.nome || p.piano_id}
+                              </option>
+                            ))}
+                        </select>
+                      </label>
+                      <button
+                        className="profilo-save"
+                        disabled={busy === kRinn || !(rinnovoAl[c.cliente_id] ?? '').trim()}
+                        onClick={() =>
+                          void azioneCliente(
+                            c.cliente_id,
+                            'rinnova',
+                            (rinnovoAl[c.cliente_id] ?? '').trim(),
+                            (rinnovoPiano[c.cliente_id] ?? '').trim() || undefined,
+                          )
+                        }
+                      >
+                        {busy === kRinn ? '⏳' : 'Applica rinnovo'}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )
+            })}
+          </div>
         </div>
       </div>
     </div>
@@ -5800,6 +6788,17 @@ function prewarmPage(t: Tipo) {
   void ensureClientCache(`/api/bollette?tipo=${t}`).catch(() => {})
   void ensureClientCache('/api/anomalie').catch(() => {})
   void ensureClientCache(`/api/budget?fonte=${t}`).catch(() => {})
+}
+
+interface AbbonamentoStato {
+  attivo?: boolean | number | null
+  scaduto?: boolean | number | null
+  motivo?: string | null
+  piano_id?: string | null
+  valido_dal?: string | null
+  valido_al?: string | null
+  stato?: string | null
+  user_auth?: boolean
 }
 
 function App() {
@@ -5844,6 +6843,14 @@ function App() {
   const [collapsed, setCollapsed] = useState(false)
   const [adminOpen, setAdminOpen] = useState(false)
   const [isAdmin, setIsAdmin] = useState(false)
+  const [impersonato, setImpersonato] = useState<{
+    utente?: string | null
+    admin?: string | null
+  } | null>(null)
+  const [profiloOpen, setProfiloOpen] = useState(false)
+  const [hasProfilo, setHasProfilo] = useState(false)
+  const [menuOpen, setMenuOpen] = useState(false)
+  const [abbonamento, setAbbonamento] = useState<AbbonamentoStato | null>(null)
 
   // Un run ETL con nuovi dati invalida la cache lato client: la dashboard
   // rimontata non deve mostrare il payload precedente.
@@ -5867,6 +6874,97 @@ function App() {
       .then((r) => setIsAdmin(r.ok))
       .catch(() => setIsAdmin(false))
   }, [])
+
+  // Banner di impersonazione (supporto admin): visibile finché l'accesso
+  // assistito è attivo; «Termina» rimuove il cookie dedicato e torna admin.
+  useEffect(() => {
+    fetch('/api/session')
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(String(r.status)))))
+      .then(
+        (j: { impersonato?: { utente?: string | null; admin?: string | null } | null }) =>
+          setImpersonato(j.impersonato ?? null),
+      )
+      .catch(() => setImpersonato(null))
+  }, [])
+
+  // Profilo personale (self-service): visibile se l'utenza è mappata su un
+  // cliente (il backend risponde 403/404 altrimenti).
+  useEffect(() => {
+    fetch('/api/profilo')
+      .then((r) => setHasProfilo(r.ok))
+      .catch(() => setHasProfilo(false))
+  }, [])
+
+  // Gate abbonamento: se scaduto/non attivo l'app si blocca con un popup a
+  // tutto schermo. null (errore di rete o API non raggiungibile) NON blocca:
+  // in caso di dubbio si lascia entrare e sono le singole API a rispondere
+  // 403 come oggi (fail-open sul gate, fail-closed sui dati).
+  useEffect(() => {
+    fetch('/api/abbonamento')
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(String(r.status)))))
+      .then((j: AbbonamentoStato) => setAbbonamento(j))
+      .catch(() => setAbbonamento(null))
+  }, [])
+
+  const ricontrollaAbbonamento = () => {
+    setAbbonamento(null)
+    fetch('/api/abbonamento')
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(String(r.status)))))
+      .then((j: AbbonamentoStato) => setAbbonamento(j))
+      .catch(() => setAbbonamento(null))
+  }
+
+  const esciApp = () => {
+    void fetch('/api/logout', { method: 'POST' }).catch(() => {})
+    window.location.assign('/login')
+  }
+
+  // Popup di blocco: abbonamento scaduto/non attivo → l'app non è utilizzabile.
+  if (abbonamento && !abbonamento.attivo) {
+    const dettaglio =
+      abbonamento.motivo === 'scaduto'
+        ? `Il piano «${abbonamento.piano_id ?? '—'}» è scaduto il ${abbonamento.valido_al ?? '—'}.`
+        : abbonamento.motivo === 'non_iniziato'
+          ? `Il piano «${abbonamento.piano_id ?? '—'}» non è ancora attivo: inizia il ${abbonamento.valido_dal ?? '—'}.`
+          : abbonamento.motivo === 'nessun_abbonamento'
+            ? 'Nessun abbonamento configurato per questo cliente.'
+            : abbonamento.motivo === 'account_bloccato'
+              ? 'Il tuo account è stato sospeso dall’amministrazione: contatta l’assistenza per riattivare l’accesso.'
+              : `Il piano «${abbonamento.piano_id ?? '—'}» non è attivo (stato: ${abbonamento.stato ?? '—'}).`
+    return (
+      <div className="abbonamento-block">
+        <div className="abbonamento-card">
+          <div className="abbonamento-icon">🔒</div>
+          <h1>Abbonamento non attivo</h1>
+          <p>
+            {dettaglio}
+            <br />
+            Rinnova l'abbonamento per riattivare le dashboard. I tuoi dati
+            restano al sicuro.
+          </p>
+          <div className="abbonamento-actions">
+            <button className="profilo-save" onClick={ricontrollaAbbonamento}>
+              🔄 Ricontrolla
+            </button>
+            {abbonamento.user_auth && (
+              <button className="profilo-logout" onClick={esciApp}>
+                Esci
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    )
+  }
+
+  const terminaImpersonazione = async () => {
+    try {
+      await fetch('/api/admin/impersona/stop', { method: 'POST' })
+    } catch {
+      /* il reload rimuove comunque il banner */
+    }
+    window.location.assign('/')
+  }
 
   return (
     <div className="shell">
@@ -5911,45 +7009,105 @@ function App() {
 
 
         </nav>
-        <button
-          className="nav-item nav-etl"
-          onClick={() => setRevOpen(true)}
-          title="Documenti estratti in attesa di conferma: finché non sono confermati non compaiono nelle dashboard (i rigettati restano esclusi)"
-        >
-          <span className="nav-icon">🧾</span>
-          <span className="nav-label">
-            Da revisionare
-            {revCount != null && revCount > 0 && <span className="rev-badge">{revCount}</span>}
-          </span>
-        </button>
-        <button
-          className={`nav-item nav-etl${exportOpen ? ' nav-item-active' : ''}`}
-          onClick={() => setExportOpen(true)}
-          title="Esporta la dashboard corrente in PDF, i dati in Excel o entrambi"
-        >
-          <span className="nav-icon">📤</span>
-          <span className="nav-label">Esporta</span>
-        </button>
-        <button
-          className={`nav-item nav-etl${etlOpen ? ' nav-item-active' : ''}`}
-          onClick={() => setEtlOpen(true)}
-          title="Lancia l'elaborazione ETL (01 Estrazione → 02 Trasformazione; la view è allineata in coda al 02)"
-        >
-          <span className="nav-icon">⚙️</span>
-          <span className="nav-label">Elaborazione</span>
-        </button>
-        {isAdmin && (
+        <div className={`nav-group${menuOpen ? ' nav-group-open' : ''}`}>
           <button
-            className={`nav-item nav-etl${adminOpen ? ' nav-item-active' : ''}`}
-            onClick={() => setAdminOpen(true)}
-            title="Genera o modifica le password degli account dei clienti (solo admin)"
+            className={`nav-item nav-etl nav-group-toggle${menuOpen ? ' nav-item-active' : ''}`}
+            onClick={() => setMenuOpen(!menuOpen)}
+            title="Azioni: revisione documenti, esportazione, elaborazione ETL, profilo, gestione utenti e uscita"
+            aria-expanded={menuOpen}
           >
-            <span className="nav-icon">👥</span>
-            <span className="nav-label">Utenti</span>
+            <span className="nav-icon">☰</span>
+            <span className="nav-label">
+              Azioni
+              {revCount != null && revCount > 0 && !menuOpen && (
+                <span className="rev-badge">{revCount}</span>
+              )}
+            </span>
+            <span className="nav-caret">{menuOpen ? '▾' : '▸'}</span>
           </button>
-        )}
+          {menuOpen && (
+            <div className="nav-group-items">
+              <button
+                className="nav-item nav-etl"
+                onClick={() => setRevOpen(true)}
+                title="Documenti estratti in attesa di conferma: finché non sono confermati non compaiono nelle dashboard (i rigettati restano esclusi)"
+              >
+                <span className="nav-icon">🧾</span>
+                <span className="nav-label">
+                  Da revisionare
+                  {revCount != null && revCount > 0 && <span className="rev-badge">{revCount}</span>}
+                </span>
+              </button>
+              <button
+                className={`nav-item nav-etl${exportOpen ? ' nav-item-active' : ''}`}
+                onClick={() => setExportOpen(true)}
+                title="Esporta la dashboard corrente in PDF, i dati in Excel o entrambi"
+              >
+                <span className="nav-icon">📤</span>
+                <span className="nav-label">Esporta</span>
+              </button>
+              <button
+                className={`nav-item nav-etl${etlOpen ? ' nav-item-active' : ''}`}
+                onClick={() => setEtlOpen(true)}
+                title="Lancia l'elaborazione ETL (01 Estrazione → 02 Trasformazione; la view è allineata in coda al 02)"
+              >
+                <span className="nav-icon">⚙️</span>
+                <span className="nav-label">Elaborazione</span>
+              </button>
+              {isAdmin && (
+                <button
+                  className={`nav-item nav-etl${adminOpen ? ' nav-item-active' : ''}`}
+                  onClick={() => setAdminOpen(true)}
+                  title="Genera o modifica le password degli account dei clienti (solo admin)"
+                >
+                  <span className="nav-icon">👥</span>
+                  <span className="nav-label">Utenti</span>
+                </button>
+              )}
+              {hasProfilo && (
+                <button
+                  className={`nav-item nav-etl${profiloOpen ? ' nav-item-active' : ''}`}
+                  onClick={() => setProfiloOpen(true)}
+                  title="I dati del tuo account: cliente, piano e gestione della tua password"
+                >
+                  <span className="nav-icon">👤</span>
+                  <span className="nav-label">Profilo</span>
+                </button>
+              )}
+              <button
+                className="nav-item nav-etl"
+                onClick={esciApp}
+                title="Esci dall'app: chiude la sessione e torna alla pagina di accesso"
+              >
+                <span className="nav-icon">🚪</span>
+                <span className="nav-label">Esci</span>
+              </button>
+            </div>
+          )}
+        </div>
       </aside>
       <main className="content">
+        {impersonato && (
+          <div
+            style={{
+              margin: '0 0 8px 0',
+              padding: '6px 10px',
+              background: '#e2f0ff',
+              borderRadius: 6,
+              fontSize: 13,
+              display: 'flex',
+              alignItems: 'center',
+              gap: 8,
+              flexWrap: 'wrap',
+            }}
+          >
+            🕵️ <span>Accesso assistito: stai vedendo i dati di <b>{impersonato.utente}</b>
+            {impersonato.admin ? ` (attivato dall'admin ${impersonato.admin})` : ''}.</span>
+            <button className="etl-btn" onClick={() => void terminaImpersonazione()}>
+              Termina
+            </button>
+          </div>
+        )}
         {fontiFallback && (
           <div
             style={{
@@ -5993,6 +7151,7 @@ function App() {
         <RevisionPanel onClose={() => setRevOpen(false)} onChanged={setRevCount} />
       )}
       {adminOpen && <AdminUtentiPanel onClose={() => setAdminOpen(false)} />}
+      {profiloOpen && <ProfiloPanel onClose={() => setProfiloOpen(false)} />}
     </div>
   )
 }

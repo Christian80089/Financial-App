@@ -552,6 +552,300 @@ body {
   padding: 10px 0;
 }
 
+/* --- Menu Azioni espandibile --- */
+/* Raggruppa Da revisionare, Esporta, Elaborazione, Utenti e Profilio sotto
+   un unico pulsante ☰ con freccia; il badge della coda di revisione resta
+   visibile anche a menu chiuso (sul pulsante Azioni). */
+.nav-caret {
+  margin-left: auto;
+  font-size: 0.7rem;
+  opacity: 0.7;
+}
+
+.nav-group-items {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 2px 0 4px 14px;
+  padding-left: 10px;
+  border-left: 2px solid rgba(255, 255, 255, 0.12);
+}
+
+.nav-group-items .nav-item {
+  padding: 8px 12px;
+  font-size: 0.9rem;
+}
+
+.sidebar-collapsed .nav-caret {
+  display: none;
+}
+
+.sidebar-collapsed .nav-group-items {
+  margin-left: 0;
+  padding-left: 0;
+  border-left: none;
+}
+
+/* --- Profilo: form moderno --- */
+.profilo-hero {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin: 14px 0 2px;
+}
+
+.profilo-avatar {
+  width: 52px;
+  height: 52px;
+  border-radius: 50%;
+  background: linear-gradient(135deg, #6366f1, #8b5cf6);
+  color: #fff;
+  font-size: 1.2rem;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  letter-spacing: 0.5px;
+}
+
+.profilo-hero-name {
+  font-size: 1.05rem;
+  font-weight: 700;
+  color: #111827;
+  line-height: 1.25;
+  word-break: break-word;
+}
+
+.profilo-hero-sub {
+  font-size: 0.8rem;
+  color: #6b7280;
+  margin-top: 2px;
+}
+
+.profilo-info {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.profilo-info-row {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  font-size: 0.85rem;
+}
+
+.profilo-info-row .k {
+  width: 120px;
+  flex-shrink: 0;
+  font-size: 0.7rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  color: #9ca3af;
+}
+
+.profilo-info-row .v {
+  color: #111827;
+  word-break: break-word;
+}
+
+.profilo-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: #f3f4f6;
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 0.75rem;
+  color: #4b5563;
+}
+
+.profilo-chip.on {
+  background: #dcfce7;
+  color: #166534;
+}
+
+.profilo-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+
+.profilo-grid .full {
+  grid-column: 1 / -1;
+}
+
+.profilo-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.profilo-label {
+  font-size: 0.68rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  color: #9ca3af;
+  padding-left: 2px;
+}
+
+.profilo-input {
+  border: 1px solid #d1d5db;
+  border-radius: 10px;
+  padding: 9px 12px;
+  font-size: 0.9rem;
+  background: #fff;
+  width: 100%;
+  box-sizing: border-box;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.profilo-input:focus {
+  outline: none;
+  border-color: #6366f1;
+  box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.15);
+}
+
+.profilo-checks {
+  display: flex;
+  gap: 14px;
+  flex-wrap: wrap;
+  font-size: 0.78rem;
+  color: #6b7280;
+}
+
+.profilo-checks .ok {
+  color: #166534;
+}
+
+.profilo-save {
+  border: none;
+  background: #6366f1;
+  color: #fff;
+  border-radius: 10px;
+  padding: 10px 16px;
+  font-size: 0.85rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+
+.profilo-save:hover:not(:disabled) {
+  background: #4f46e5;
+}
+
+.profilo-save:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.profilo-logout {
+  border: 1px solid #fca5a5;
+  background: #fef2f2;
+  color: #b91c1c;
+  border-radius: 10px;
+  padding: 8px 14px;
+  font-size: 0.85rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.profilo-logout:hover {
+  background: #fee2e2;
+}
+
+/* --- Campo password con toggle occhio --- */
+.pwd-field {
+  position: relative;
+  display: block;
+}
+
+.pwd-field .profilo-input {
+  padding-right: 2.6rem;
+}
+
+.pwd-toggle {
+  position: absolute;
+  right: 6px;
+  top: 50%;
+  transform: translateY(-50%);
+  background: none;
+  border: none;
+  cursor: pointer;
+  font-size: 0.95rem;
+  padding: 4px 6px;
+  border-radius: 6px;
+  color: #6b7280;
+  line-height: 1;
+}
+
+.pwd-toggle:hover {
+  background: #f3f4f6;
+  color: #111827;
+}
+
+/* larghezza fissa nelle celle della tabella admin */
+td .pwd-field {
+  width: 170px;
+}
+
+@media (max-width: 520px) {
+  .profilo-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* --- Popup blocco abbonamento scaduto --- */
+.abbonamento-block {
+  position: fixed;
+  inset: 0;
+  background: rgba(17, 24, 39, 0.92);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 300;
+  padding: 16px;
+}
+
+.abbonamento-card {
+  background: #fff;
+  border-radius: 16px;
+  padding: 36px 40px;
+  max-width: 440px;
+  width: 100%;
+  text-align: center;
+  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.45);
+}
+
+.abbonamento-icon {
+  font-size: 3rem;
+  margin-bottom: 6px;
+}
+
+.abbonamento-card h1 {
+  font-size: 1.35rem;
+  color: #111827;
+  margin: 0 0 12px;
+}
+
+.abbonamento-card p {
+  color: #4b5563;
+  font-size: 0.92rem;
+  line-height: 1.55;
+  margin: 0 0 20px;
+}
+
+.abbonamento-actions {
+  display: flex;
+  gap: 10px;
+  justify-content: center;
+  flex-wrap: wrap;
+}
+
 .content {
   flex: 1;
   min-width: 0;

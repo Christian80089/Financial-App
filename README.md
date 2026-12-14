@@ -111,7 +111,6 @@ L'immagine usa già `DATA_BACKEND=local` e legge i parquet dal volume `/app/data
 | --- | --- | --- |
 | `DATA_BACKEND` | `databricks` | `local` (DuckDB) o `databricks` |
 | `DATA_DIR` | `./data` | Solo modalità `local` |
-| `BOLLETTE_CATALOG` | `workspace` | Catalog Unity Catalog delle tabelle |
 | `BOLLETTE_WAREHOUSE_ID` | primo disponibile | Solo backend `databricks` |
 | `DATABRICKS_HOST` / `DATABRICKS_TOKEN` | — | Solo backend `databricks` da host esterno |
 | `APP_USERNAME` / `APP_PASSWORD` | non impostate | Abilitano HTTP Basic (consigliate fuori Databricks) |
