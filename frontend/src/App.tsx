@@ -1770,10 +1770,15 @@ function Dashboard({ tipo }: { tipo: 'luce' | 'gas' | 'acqua' | 'tari' | 'condom
                 {kpis.avgPrice !== null ? `${decFmt(kpis.avgPrice)} ${cfg.unitaPrezzo}` : '—'}
               </span>
             </div>
-            <div className="kpi">
-              <span className="kpi-label">{tipo === 'condominio' ? 'Documenti' : tipo === 'aci' ? 'Ricevute' : tipo === 'assicurazioni' ? 'Polizze' : tipo === 'internet' ? 'Fatture' : 'Bollette'}</span>
-              <span className="kpi-value">{kpis.n}</span>
-            </div>
+            {/* Conteggio documenti: nascosto per acqua, tari, condominio, aci e
+                assicurazioni (richiesta 14/12/2026: duplicava il conteggio del
+                sottotitolo) */}
+            {!['acqua', 'tari', 'condominio', 'aci', 'assicurazioni'].includes(tipo) && (
+              <div className="kpi">
+                <span className="kpi-label">{tipo === 'internet' ? 'Fatture' : 'Bollette'}</span>
+                <span className="kpi-value">{kpis.n}</span>
+              </div>
+            )}
             <div className="kpi">
               <span className="kpi-label">Spesa media</span>
               <span className="kpi-value">{kpis.avgBolletta !== null ? eur(kpis.avgBolletta) : '—'}</span>
@@ -2759,10 +2764,6 @@ function StipendioDashboard() {
             <div className="kpi">
               <span className="kpi-label">Ritenute totali</span>
               <span className="kpi-value">{eur(kpis.ritenute)}</span>
-            </div>
-            <div className="kpi">
-              <span className="kpi-label">Buste</span>
-              <span className="kpi-value">{kpis.n}</span>
             </div>
             <div className="kpi">
               <span className="kpi-label">Netto medio</span>
@@ -5630,6 +5631,160 @@ function RevisionPanel({
   )
 }
 
+// Sezione admin (visibile solo se l'identità è in APP_ADMINS, lato backend):
+// elenco degli account dei clienti con generazione (password casuale
+// mostrata UNA volta) e modifica della password di accesso esterno.
+interface UtenteAdmin {
+  identita: string
+  cliente_id: string
+  cliente_nome?: string | null
+  accesso_esterno?: boolean | number | null
+}
+
+function AdminUtentiPanel({ onClose }: { onClose: () => void }) {
+  const [righe, setRighe] = useState<UtenteAdmin[] | null>(null)
+  const [errore, setErrore] = useState<string | null>(null)
+  const [busy, setBusy] = useState<string | null>(null)
+  const [newPwd, setNewPwd] = useState<Record<string, string>>({})
+  const [msg, setMsg] = useState<string | null>(null)
+  const [generata, setGenerata] = useState<{ identita: string; password: string } | null>(null)
+
+  useEffect(() => {
+    setErrore(null)
+    fetch('/api/admin/utenti')
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`API error ${r.status}`))))
+      .then((j: { righe?: UtenteAdmin[] }) => setRighe(j.righe ?? []))
+      .catch(() => setErrore('elenco utenti non raggiungibile'))
+  }, [])
+
+  const salva = async (identita: string, password: string | null) => {
+    setBusy(identita)
+    setErrore(null)
+    setMsg(null)
+    setGenerata(null)
+    try {
+      const r = await fetch('/api/admin/utenti/password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(password ? { identita, password } : { identita }),
+      })
+      const j: { ok?: boolean; generata?: boolean; password?: string | null; detail?: string } =
+        await r.json().catch(() => ({}))
+      if (!r.ok) {
+        setErrore(j.detail ?? `errore ${r.status}`)
+        return
+      }
+      if (j.generata && j.password) setGenerata({ identita, password: j.password })
+      else setMsg(`✅ Password impostata per ${identita}`)
+      setRighe((rs) =>
+        (rs ?? []).map((u) => (u.identita === identita ? { ...u, accesso_esterno: true } : u)),
+      )
+      setNewPwd((m) => ({ ...m, [identita]: '' }))
+    } catch {
+      setErrore('errore di rete')
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const copia = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text)
+      setMsg('📋 Password copiata negli appunti')
+    } catch {
+      setMsg(null)
+    }
+  }
+
+  return (
+    <div className="etl-overlay" onClick={onClose}>
+      <div className="etl-modal" onClick={(e) => e.stopPropagation()}>
+        <div className="etl-head">
+          <h2>👥 Gestione utenti</h2>
+          <button className="etl-close" onClick={onClose}>✕</button>
+        </div>
+        <div className="etl-section">
+          <p className="etl-hint">
+            Password di accesso esterno (login per-utente) degli account dei
+            clienti. «🔑 Genera» crea una password casuale mostrata una sola
+            volta; «Salva» imposta quella digitata (minimo 8 caratteri). Le
+            sessioni già attive di quell'utente vengono invalidate subito; su
+            altri processi la modifica può richiedere fino a 5 minuti.
+          </p>
+          {errore && <p className="etl-msg etl-err">{errore}</p>}
+          {generata && (
+            <div className="etl-done">
+              🔑 <b>{generata.identita}</b>: <code>{generata.password}</code> — copiala
+              ora, non sarà più visibile.{' '}
+              <button className="etl-btn" onClick={() => void copia(generata.password)}>
+                📋 Copia
+              </button>
+            </div>
+          )}
+          {msg && <p className="etl-msg">{msg}</p>}
+          {righe === null ? (
+            <p className="etl-msg">Caricamento…</p>
+          ) : righe.length === 0 ? (
+            <div className="etl-done">Nessun utente configurato.</div>
+          ) : (
+            <table className="rev-table">
+              <thead>
+                <tr>
+                  <th>Identità</th>
+                  <th>Cliente</th>
+                  <th>Accesso esterno</th>
+                  <th>Nuova password</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody>
+                {righe.map((u) => {
+                  const pwd = (newPwd[u.identita] ?? '').trim()
+                  return (
+                    <tr key={u.identita}>
+                      <td className="wrap">{u.identita}</td>
+                      <td>{u.cliente_nome || u.cliente_id}</td>
+                      <td>{u.accesso_esterno ? '✅ attivo' : '— nessuno'}</td>
+                      <td>
+                        <input
+                          type="text"
+                          value={newPwd[u.identita] ?? ''}
+                          onChange={(e) =>
+                            setNewPwd((m) => ({ ...m, [u.identita]: e.target.value }))
+                          }
+                          placeholder="min 8 caratteri"
+                          autoComplete="off"
+                        />
+                      </td>
+                      <td style={{ whiteSpace: 'nowrap' }}>
+                        <button
+                          className="etl-btn"
+                          disabled={busy === u.identita}
+                          onClick={() => void salva(u.identita, null)}
+                          title="Genera una password casuale e mostrala una volta"
+                        >
+                          {busy === u.identita ? '⏳' : '🔑 Genera'}
+                        </button>{' '}
+                        <button
+                          className="etl-btn"
+                          disabled={busy === u.identita || pwd.length < 8}
+                          onClick={() => void salva(u.identita, pwd)}
+                        >
+                          Salva
+                        </button>
+                      </td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          )}
+        </div>
+      </div>
+    </div>
+  )
+}
+
 // Precarica i dati in background quando l'utente si prepara a navigare:
 // hover/focus, senza attendere il click e senza bloccare l'interfaccia.
 function prewarmPage(t: Tipo) {
@@ -5687,6 +5842,8 @@ function App() {
   const [exportOpen, setExportOpen] = useState(false)
   const [revCount, setRevCount] = useState<number | null>(null)
   const [collapsed, setCollapsed] = useState(false)
+  const [adminOpen, setAdminOpen] = useState(false)
+  const [isAdmin, setIsAdmin] = useState(false)
 
   // Un run ETL con nuovi dati invalida la cache lato client: la dashboard
   // rimontata non deve mostrare il payload precedente.
@@ -5702,6 +5859,14 @@ function App() {
       .then((j: { n?: number }) => setRevCount(j.n ?? 0))
       .catch(() => setRevCount(null))
   }, [refreshTick])
+
+  // Sezione admin (Gestione utenti): visibile solo se l'identità è in
+  // APP_ADMINS — il backend risponde 403 altrimenti (probe leggero).
+  useEffect(() => {
+    fetch('/api/admin/utenti')
+      .then((r) => setIsAdmin(r.ok))
+      .catch(() => setIsAdmin(false))
+  }, [])
 
   return (
     <div className="shell">
@@ -5773,6 +5938,16 @@ function App() {
           <span className="nav-icon">⚙️</span>
           <span className="nav-label">Elaborazione</span>
         </button>
+        {isAdmin && (
+          <button
+            className={`nav-item nav-etl${adminOpen ? ' nav-item-active' : ''}`}
+            onClick={() => setAdminOpen(true)}
+            title="Genera o modifica le password degli account dei clienti (solo admin)"
+          >
+            <span className="nav-icon">👥</span>
+            <span className="nav-label">Utenti</span>
+          </button>
+        )}
       </aside>
       <main className="content">
         {fontiFallback && (
@@ -5817,6 +5992,7 @@ function App() {
       {revOpen && (
         <RevisionPanel onClose={() => setRevOpen(false)} onChanged={setRevCount} />
       )}
+      {adminOpen && <AdminUtentiPanel onClose={() => setAdminOpen(false)} />}
     </div>
   )
 }

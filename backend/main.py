@@ -2047,6 +2047,12 @@ _LOGIN_PAGE_HTML = """<!doctype html>
   input { width:100%; padding:.65rem .8rem; margin-bottom:1.1rem; background:#0f1419;
           color:#e6e6e6; border:1px solid #2c3742; border-radius:8px; font-size:1rem; }
   input:focus { outline:none; border-color:#4da3ff; }
+  .pwd { position:relative; margin-bottom:1.1rem; }
+  .pwd input { margin-bottom:0; padding-right:2.8rem; }
+  .pwd .toggle { position:absolute; right:.5rem; top:50%; transform:translateY(-50%);
+                  width:auto; padding:.2rem; margin:0; background:none; border:none;
+                  color:#8b98a5; font-size:1rem; cursor:pointer; border-radius:4px; }
+  .pwd .toggle:hover { background:none; color:#e6e6e6; }
   button { width:100%; padding:.7rem; background:#2f81f7; border:none; border-radius:8px;
            color:#fff; font-size:1rem; font-weight:600; cursor:pointer; }
   button:hover { background:#3b8bfd; }
@@ -2061,17 +2067,25 @@ _LOGIN_PAGE_HTML = """<!doctype html>
     <h1>Dashboard Finanze</h1>
     <p class="sub">Accedi con le credenziali del tuo cliente</p>
     <div class="errore" id="err"></div>
-    <label for="u">Email / utenza</label>
+    <label for="u">Email</label>
     <input id="u" type="text" required autofocus autocomplete="username">
     <label for="p">Password</label>
-    <input id="p" type="password" required autocomplete="current-password">
+    <div class="pwd">
+      <input id="p" type="password" required autocomplete="current-password">
+      <button type="button" class="toggle" id="toggle" aria-label="Mostra password">👁</button>
+    </div>
     <button type="submit" id="b">Accedi</button>
     <p class="nota">Password dimenticata? Contatta l'amministrazione.</p>
   </form>
 <script>
   const f = document.getElementById('f'), err = document.getElementById('err'),
         b = document.getElementById('b'), u = document.getElementById('u'),
-        p = document.getElementById('p');
+        p = document.getElementById('p'), tg = document.getElementById('toggle');
+  tg.addEventListener('click', () => {
+    const mostra = p.type === 'password';
+    p.type = mostra ? 'text' : 'password';
+    tg.textContent = mostra ? '🙈' : '👁';
+  });
   f.addEventListener('submit', async (e) => {
     e.preventDefault();
     err.style.display = 'none'; b.disabled = true; b.textContent = 'Accesso in corso…';
@@ -2184,6 +2198,107 @@ def api_logout():
     resp = JSONResponse({"ok": True})
     resp.delete_cookie(_SESSION_COOKIE, path="/")
     return resp
+
+
+# --- Amministrazione utenti (identità in APP_ADMINS) ---
+# Sezione riservata: chi è in APP_ADMINS (email separate da virgola)
+# può generare o modificare le password di accesso esterno di tutti gli
+# account in clienti_utenti. Senza APP_ADMINS la sezione è disattivata
+# (fail-closed: 403 per tutti).
+_ADMIN_IDENTITIES = {
+    x.strip().lower()
+    for x in os.environ.get("APP_ADMINS", "").split(",")
+    if x.strip()
+}
+
+
+def _require_admin(request: Request) -> str:
+    user = _request_user(request)
+    if user not in _ADMIN_IDENTITIES:
+        raise HTTPException(status_code=403, detail="riservato agli amministratori")
+    return user
+
+
+def _genera_password() -> str:
+    """Password casuale leggibile: 4 gruppi di 4 (minuscole + cifre)."""
+    alphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
+    return "-".join(
+        "".join(secrets.choice(alphabet) for _ in range(4)) for _ in range(4)
+    )
+
+
+@app.get("/api/admin/utenti")
+def admin_utenti(request: Request):
+    """Elenco degli account: identità, cliente, accesso esterno attivo."""
+    _require_admin(request)
+    try:
+        righe = run_query(
+            f"SELECT cu.identita, cu.cliente_id, c.nome AS cliente_nome, "
+            f"(cu.password_hash IS NOT NULL) AS accesso_esterno "
+            f"FROM {CONFIG_SCHEMA}.clienti_utenti cu "
+            f"LEFT JOIN {CONFIG_SCHEMA}.clienti c ON c.cliente_id = cu.cliente_id "
+            f"ORDER BY cu.cliente_id, cu.identita"
+        )
+    except Exception as exc:
+        raise _internal_error("Errore lettura utenti", exc)
+    return {"righe": righe, "n": len(righe)}
+
+
+@app.post("/api/admin/utenti/password")
+def admin_utenti_password(request: Request, payload: dict[str, Any]):
+    """Genera (password in chiaro nella risposta, UNA volta sola) o imposta
+    la password di un account. Le sessioni attive dell'utente sono invalidate
+    subito (token legato all'hash); la nuova password è attiva appena la cache
+    identità si aggiorna (max 5 min)."""
+    admin = _require_admin(request)
+    identita = str(payload.get("identita") or "").strip().lower()
+    if not identita:
+        raise HTTPException(status_code=400, detail="identita mancante")
+    password = payload.get("password")
+    if password is None or str(password) == "":
+        password = _genera_password()
+        generata = True
+    else:
+        password = str(password)
+        if len(password) < 8:
+            raise HTTPException(
+                status_code=400, detail="password troppo corta: minimo 8 caratteri"
+            )
+        generata = False
+    try:
+        esistenti = [
+            r["identita"].strip().lower()
+            for r in run_query(f"SELECT identita FROM {CONFIG_SCHEMA}.clienti_utenti")
+        ]
+        if identita not in esistenti:
+            raise HTTPException(
+                status_code=404, detail=f"identita non trovata: {identita}"
+            )
+        h = _hash_password(password)
+        run_query(
+            f"UPDATE {CONFIG_SCHEMA}.clienti_utenti "
+            f"SET password_hash = '{_esc_sql(h)}' "
+            f"WHERE LOWER(identita) = '{_esc_sql(identita)}'"
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise _internal_error("Errore aggiornamento password", exc)
+    # forza il refill della cache identità al prossimo accesso
+    _user_cache["ts"] = 0.0
+    logger.info(
+        "Password utente '%s' %s dall'admin '%s'",
+        identita,
+        "generata" if generata else "impostata",
+        admin,
+    )
+    return {
+        "ok": True,
+        "identita": identita,
+        "generata": generata,
+        # la password in chiaro torna SOLO se generata (da mostrare una volta)
+        "password": password if generata else None,
+    }
 
 
 # --- Static Files Setup ---

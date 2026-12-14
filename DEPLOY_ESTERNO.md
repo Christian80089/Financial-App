@@ -64,6 +64,15 @@ sessione. `APP_SESSION_SECRET` (facoltativo): firmando i cookie con un
 segreto stabile i login sopravvivono ai riavvii del container; senza, il
 segreto è casuale per processo e ogni riavvio slogga tutti.
 
+**Sezione admin (Gestione utenti)** (14/12/2026): `APP_ADMINS` (email
+separate da virgola, es. `christiandelprete01@gmail.com`) abilita il
+pulsante 👥 Utenti in fondo alla sidebar (visibile solo a chi è in lista,
+verificato dal backend a ogni chiamata). Consente di generare password
+casuali (mostrate una sola volta, con copia negli appunti) o impostarne una
+scegliuta (min 8 caratteri) per ogni account in `clienti_utenti`; le sessioni
+attive di quell'utente sono invalidate subito. Senza `APP_ADMINS` la sezione
+è disattivata (403 fail-closed per tutti).
+
 ### 2. Secret OAuth M2M del service principal (una tantum)
 
 Il service principal `app-4ldekw financial-app` ha già i permessi necessari
