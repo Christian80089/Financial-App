@@ -5772,7 +5772,7 @@ function ProfiloPanel({ onClose }: { onClose: () => void }) {
     } catch {
       /* il redirect gestisce tutto */
     }
-    window.location.assign('/login')
+    window.location.assign('/login?esci=1')
   }
 
   const nuovaOk = nuova.length >= 8 && nuova === conferma
@@ -6914,9 +6914,17 @@ function App() {
       .catch(() => setAbbonamento(null))
   }
 
-  const esciApp = () => {
-    void fetch('/api/logout', { method: 'POST' }).catch(() => {})
-    window.location.assign('/login')
+  // Logout attendibile: la POST deve completare PRIMA del redirect, altrimenti
+  // la navigazione abortisce la richiesta e la sessione (o l'impersonazione)
+  // resta valida e /login rimanda indietro all'app. ?esci=1 forza /login a
+  // mostrarsi SEMPRE, anche se residuasse una sessione.
+  const esciApp = async () => {
+    try {
+      await fetch('/api/logout', { method: 'POST' })
+    } catch {
+      /* il redirect a /login gestisce comunque l'uscita */
+    }
+    window.location.assign('/login?esci=1')
   }
 
   // Popup di blocco: abbonamento scaduto/non attivo → l'app non è utilizzabile.

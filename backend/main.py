@@ -2152,8 +2152,15 @@ _LOGIN_PAGE_HTML = """<!doctype html>
 
 
 @app.get("/login")
-def login_page(request: Request):
-    """Pagina di login: se già autenticato (sessione o Basic) rimanda all'app."""
+def login_page(request: Request, esci: bool = False):
+    """Pagina di login: se già autenticato (sessione o Basic) rimanda all'app.
+
+    `?esci=1` (arrivo dal pulsante Esci dell'app): la pagina viene mostrata
+    SEMPRE, anche con una sessione ancora valida, così il logout porta
+    sempre qui e il cambio account è senza ambiguità.
+    """
+    if esci:
+        return HTMLResponse(_LOGIN_PAGE_HTML)
     if _session_identity(request) is not None:
         return RedirectResponse("/", status_code=302)
     header = request.headers.get("authorization", "")
