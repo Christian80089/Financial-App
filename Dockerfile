@@ -26,7 +26,7 @@ RUN npm install && npm run build
 # --- Stage 2: runtime Python ---
 FROM python:3.12-slim
 WORKDIR /app
-COPY requirements-local.txt ./
+COPY requirements.txt constraints.txt requirements-local.txt ./
 RUN pip install --no-cache-dir -r requirements-local.txt
 COPY backend/ ./backend/
 COPY --from=frontend /app/backend/static ./backend/static
