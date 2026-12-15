@@ -2356,6 +2356,109 @@ def admin_utenti(request: Request):
     }
 
 
+@app.post("/api/admin/clienti")
+def admin_crea_cliente(request: Request, payload: dict[str, Any]):
+    """Crea un cliente con abbonamento Base attivo e, se richiesto, un
+    account iniziale. Il catalogo deve essere già predisposto: l'onboarding
+    delle fonti e delle tabelle curate rimane un passaggio separato."""
+    admin = _require_admin(request)
+    cliente_id = str(payload.get("cliente_id") or "").strip().lower()
+    nome = str(payload.get("nome") or "").strip()
+    uc_catalog = str(payload.get("uc_catalog") or "").strip().lower()
+    identita = str(payload.get("identita") or "").strip().lower()
+    password = payload.get("password")
+    valid_al = str(payload.get("valido_al") or "").strip()
+    if not cliente_id or not all(x.isalnum() or x in "-_" for x in cliente_id):
+        raise HTTPException(
+            status_code=400,
+            detail="cliente_id non valido: usa lettere, cifre, - o _",
+        )
+    if not nome:
+        raise HTTPException(status_code=400, detail="nome cliente mancante")
+    if not uc_catalog or not all(x.isalnum() or x in "_-" for x in uc_catalog):
+        raise HTTPException(
+            status_code=400,
+            detail="uc_catalog non valido: specifica il catalogo Unity Catalog",
+        )
+    if not valid_al:
+        raise HTTPException(status_code=400, detail="valido_al mancante")
+    try:
+        al = datetime.strptime(valid_al, "%Y-%m-%d").date().isoformat()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="valido_al deve essere YYYY-MM-DD")
+    generata = False
+    if password is None or str(password) == "":
+        password = _genera_password()
+        generata = True
+    else:
+        password = str(password)
+        if len(password) < 8:
+            raise HTTPException(
+                status_code=400, detail="password troppo corta: minimo 8 caratteri"
+            )
+    try:
+        esistenti = run_query(
+            f"SELECT cliente_id, uc_catalog FROM {CONFIG_SCHEMA}.clienti "
+            f"WHERE cliente_id = '{_esc_sql(cliente_id)}' OR uc_catalog = '{_esc_sql(uc_catalog)}'"
+        )
+        if esistenti:
+            conflitto = esistenti[0]
+            campo = "ID" if conflitto["cliente_id"] == cliente_id else "catalogo"
+            raise HTTPException(
+                status_code=409, detail=f"{campo} cliente già esistente"
+            )
+        if identita:
+            if "@" not in identita or "." not in identita.split("@", 1)[1]:
+                raise HTTPException(status_code=400, detail="identita non valida: serve un'email")
+            usati = [
+                r["identita"].strip().lower()
+                for r in run_query(
+                    f"SELECT identita FROM {CONFIG_SCHEMA}.clienti_utenti "
+                    f"WHERE LOWER(identita) = '{_esc_sql(identita)}'"
+                )
+            ]
+            if usati:
+                raise HTTPException(status_code=409, detail=f"identita già esistente: {identita}")
+        run_query(
+            f"INSERT INTO {CONFIG_SCHEMA}.clienti "
+            f"(cliente_id, nome, uc_catalog, stato, creato_at, aggiornato_at, aggiornato_da) "
+            f"VALUES ('{_esc_sql(cliente_id)}', '{_esc_sql(nome)}', "
+            f"'{_esc_sql(uc_catalog)}', 'attivo', current_timestamp(), "
+            f"current_timestamp(), '{_esc_sql(admin)}')"
+        )
+        run_query(
+            f"INSERT INTO {CONFIG_SCHEMA}.abbonamenti "
+            f"(abbonamento_id, cliente_id, piano_id, valido_dal, valido_al, "
+            f"stato, aggiornato_da, aggiornato_at, fonte_aggiornamento) "
+            f"VALUES ('abb-{_esc_sql(cliente_id)}-base', '{_esc_sql(cliente_id)}', "
+            f"'base', current_date(), DATE '{al}', 'attivo', '{_esc_sql(admin)}', "
+            f"current_timestamp(), 'admin-app')"
+        )
+        if identita:
+            run_query(
+                f"INSERT INTO {CONFIG_SCHEMA}.clienti_utenti "
+                f"(cliente_id, identita, creato_at, password_hash) "
+                f"VALUES ('{_esc_sql(cliente_id)}', '{_esc_sql(identita)}', "
+                f"current_timestamp(), '{_esc_sql(_hash_password(str(password)))}')"
+            )
+            _user_cache["ts"] = 0.0
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise _internal_error("Errore creazione cliente", exc)
+    _cliente_cache.pop(cliente_id, None)
+    logger.info("Cliente '%s' creato dall'admin '%s'", cliente_id, admin)
+    return {
+        "ok": True,
+        "cliente_id": cliente_id,
+        "uc_catalog": uc_catalog,
+        "valido_al": al,
+        "identita": identita or None,
+        "generata": generata if identita else False,
+        "password": str(password) if identita and generata else None,
+    }
+
+
 @app.post("/api/admin/utenti")
 def admin_crea_utente(request: Request, payload: dict[str, Any]):
     """Crea un nuovo utente: identità (email) + cliente + password facoltativa
