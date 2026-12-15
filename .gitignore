@@ -1,0 +1,36 @@
+# Secreti e configurazione locale
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+secrets.json
+credentials.json
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.coverage
+
+# Node e build frontend
+node_modules/
+frontend/dist/
+
+# Output di build backend
+backend/static/*
+!backend/static/.gitkeep
+
+# Dati e file di lavoro locali
+data/
+*.parquet
+uploads/
+*.log
+
+# Sistema ed editor
+.DS_Store
+.idea/
+.vscode/

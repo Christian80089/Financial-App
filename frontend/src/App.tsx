@@ -6071,7 +6071,9 @@ function AdminUtentiPanel({ onExit }: { onExit: () => void }) {
   const [rinnovoAl, setRinnovoAl] = useState<Record<string, string>>({})
   const [rinnovoPiano, setRinnovoPiano] = useState<Record<string, string>>({})
   const [tab, setTab] = useState<'clienti' | 'utenti'>('clienti')
-  const [nuovoClienteId, setNuovoClienteId] = useState('')
+  const [clienteRicerca, setClienteRicerca] = useState('')
+  const [clienteStatoFiltro, setClienteStatoFiltro] = useState<'tutti' | 'attivi' | 'sospesi'>('tutti')
+  const [clientePagina, setClientePagina] = useState(1)
   const [nuovoClienteNome, setNuovoClienteNome] = useState('')
   const [nuovoClienteCatalog, setNuovoClienteCatalog] = useState('')
   const [nuovoClienteEmail, setNuovoClienteEmail] = useState('')
@@ -6079,6 +6081,30 @@ function AdminUtentiPanel({ onExit }: { onExit: () => void }) {
   const [showNuovoClientePwd, setShowNuovoClientePwd] = useState(false)
   const [nuovoClienteAl, setNuovoClienteAl] = useState(
     () => new Date(Date.now() + 365 * 86400000).toISOString().slice(0, 10),
+  )
+
+  const clientiFiltrati = useMemo(() => {
+    const termine = clienteRicerca.trim().toLowerCase()
+    return clienti
+      .filter((c) => {
+        if (clienteStatoFiltro === 'attivi' && c.stato !== 'attivo') return false
+        if (clienteStatoFiltro === 'sospesi' && c.stato === 'attivo') return false
+        if (!termine) return true
+        return (c.nome || '').toLowerCase().includes(termine) || c.cliente_id.toLowerCase().includes(termine)
+      })
+      .sort((a, b) => {
+        const attivoA = a.stato === 'attivo' ? 0 : 1
+        const attivoB = b.stato === 'attivo' ? 0 : 1
+        if (attivoA !== attivoB) return attivoA - attivoB
+        return (a.nome || a.cliente_id).localeCompare(b.nome || b.cliente_id, 'it')
+      })
+  }, [clienti, clienteRicerca, clienteStatoFiltro])
+  const clientiPerPagina = 10
+  const pagineClienti = Math.max(1, Math.ceil(clientiFiltrati.length / clientiPerPagina))
+  const paginaClientiAttuale = Math.min(clientePagina, pagineClienti)
+  const clientiInPagina = clientiFiltrati.slice(
+    (paginaClientiAttuale - 1) * clientiPerPagina,
+    paginaClientiAttuale * clientiPerPagina,
   )
 
   const ricarica = () => {
@@ -6215,7 +6241,6 @@ function AdminUtentiPanel({ onExit }: { onExit: () => void }) {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          cliente_id: nuovoClienteId.trim(),
           nome: nuovoClienteNome.trim(),
           uc_catalog: nuovoClienteCatalog.trim(),
           identita: nuovoClienteEmail.trim() || null,
@@ -6241,7 +6266,6 @@ function AdminUtentiPanel({ onExit }: { onExit: () => void }) {
       setMsg(
         `✅ Cliente ${j.cliente_id} creato${j.identita ? ` con account ${j.identita}` : ''}`,
       )
-      setNuovoClienteId('')
       setNuovoClienteNome('')
       setNuovoClienteCatalog('')
       setNuovoClienteEmail('')
@@ -6397,6 +6421,12 @@ function AdminUtentiPanel({ onExit }: { onExit: () => void }) {
             Utenti
           </button>
         </div>
+        <div className="admin-guida" role="note">
+          <b>Cliente</b> è l'organizzazione con il proprio catalogo e abbonamento;{' '}
+          <b>utente</b> è la persona che accede con credenziali e vede i dati di un cliente.
+          Usa <b>Clienti</b> per onboarding, piano e sospensione dell'organizzazione;
+          usa <b>Utenti</b> per account, password, impersonazione e blocco dell'accesso.
+        </div>
 
         {errore && <div className="admin-alert error">{errore}</div>}
         {generata && (
@@ -6422,15 +6452,6 @@ function AdminUtentiPanel({ onExit }: { onExit: () => void }) {
               </div>
               <div className="admin-form-grid">
                 <label className="profilo-field">
-                  <span className="profilo-label">ID cliente</span>
-                  <input
-                    className="profilo-input"
-                    value={nuovoClienteId}
-                    onChange={(e) => setNuovoClienteId(e.target.value)}
-                    placeholder="nuovo-cliente"
-                  />
-                </label>
-                <label className="profilo-field">
                   <span className="profilo-label">Nome visibile</span>
                   <input
                     className="profilo-input"
@@ -6449,7 +6470,7 @@ function AdminUtentiPanel({ onExit }: { onExit: () => void }) {
                   />
                 </label>
                 <label className="profilo-field">
-                  <span className="profilo-label">Base attiva fino al</span>
+                  <span className="profilo-label">Accesso fino al</span>
                   <input
                     className="profilo-input"
                     type="date"
@@ -6480,13 +6501,12 @@ function AdminUtentiPanel({ onExit }: { onExit: () => void }) {
               </div>
               <div className="admin-action-row">
                 <p>
-                  Catalogo e fonti dati devono essere già predisposti. Il cliente nasce attivo con abbonamento Base.
+                  ID assegnato automaticamente dal nome visibile. Catalogo e fonti dati devono essere già predisposti; il cliente nasce attivo con abbonamento Base.
                 </p>
                 <button
                   className="profilo-save"
                   disabled={
                     busy === 'nuovo-cliente' ||
-                    !nuovoClienteId.trim() ||
                     !nuovoClienteNome.trim() ||
                     !nuovoClienteCatalog.trim() ||
                     !nuovoClienteAl
@@ -6498,153 +6518,222 @@ function AdminUtentiPanel({ onExit }: { onExit: () => void }) {
               </div>
             </section>
 
-            <div className="admin-card-list">
-              {clienti.map((c) => {
-                const kSosp = `${c.cliente_id}:sospendi`
-                const kRiatt = `${c.cliente_id}:riattiva`
-                const kRinn = `${c.cliente_id}:rinnova`
-                const kCliS = `${c.cliente_id}:cliente_sospende`
-                const kCliA = `${c.cliente_id}:cliente_attiva`
-                return (
-                  <section className="admin-card entity-card" key={c.cliente_id}>
-                    <div className="entity-card-head">
-                      <div>
-                        <h3>{c.nome || c.cliente_id}</h3>
-                        <span className="entity-sub">ID: {c.cliente_id}</span>
-                      </div>
-                      <span
-                        className={`admin-pill ${c.stato === 'attivo' ? 'ok' : 'bad'}`}
-                      >
-                        {c.stato === 'attivo' ? 'Cliente attivo' : 'Cliente sospeso'}
-                      </span>
-                    </div>
-                    <div className="entity-meta">
-                      <div>
-                        <span>Abbonamento</span>
-                        <b>{c.piano_id ?? 'Nessuno'}</b>
-                      </div>
-                      <div>
-                        <span>Validità</span>
-                        <b>{c.valido_dal && c.valido_al ? `${c.valido_dal} → ${c.valido_al}` : '—'}</b>
-                      </div>
-                      <div>
-                        <span>Stato</span>
-                        <span
-                          className={`admin-pill ${c.abbonamento_attivo ? 'ok' : 'warn'}`}
-                        >
-                          {c.abbonamento_attivo ? 'Attivo' : 'Non attivo'}
-                        </span>
-                      </div>
-                    </div>
-                    <div className="admin-buttons">
-                      {rinnovoAperto === c.cliente_id ? (
-                        <button className="etl-btn" onClick={() => setRinnovoAperto(null)}>
-                          Annulla rinnovo
-                        </button>
-                      ) : (
-                        <button
-                          className="etl-btn"
-                          disabled={busy === kRinn}
-                          onClick={() => {
-                            setRinnovoAperto(c.cliente_id)
-                            setRinnovoAl((m) => ({
-                              ...m,
-                              [c.cliente_id]:
-                                c.valido_al ?? new Date().toISOString().slice(0, 10),
-                            }))
-                            setRinnovoPiano((m) => ({ ...m, [c.cliente_id]: c.piano_id ?? '' }))
-                          }}
-                        >
-                          Rinnova
-                        </button>
-                      )}
-                      {c.stato_abb === 'attivo' || c.abbonamento_attivo ? (
-                        <button
-                          className="etl-btn"
-                          disabled={busy === kSosp}
-                          onClick={() => void azioneCliente(c.cliente_id, 'sospendi')}
-                        >
-                          {busy === kSosp ? '…' : 'Sospendi abbonamento'}
-                        </button>
-                      ) : (
-                        <button
-                          className="etl-btn"
-                          disabled={busy === kRiatt}
-                          onClick={() => void azioneCliente(c.cliente_id, 'riattiva')}
-                        >
-                          {busy === kRiatt ? '…' : 'Riattiva abbonamento'}
-                        </button>
-                      )}
-                      {c.stato === 'attivo' ? (
-                        <button
-                          className="etl-btn danger"
-                          disabled={busy === kCliS}
-                          onClick={() => void azioneCliente(c.cliente_id, 'cliente_sospende')}
-                        >
-                          {busy === kCliS ? '…' : 'Sospendi cliente'}
-                        </button>
-                      ) : (
-                        <button
-                          className="etl-btn"
-                          disabled={busy === kCliA}
-                          onClick={() => void azioneCliente(c.cliente_id, 'cliente_attiva')}
-                        >
-                          {busy === kCliA ? '…' : 'Riattiva cliente'}
-                        </button>
-                      )}
-                    </div>
-                    {rinnovoAperto === c.cliente_id && (
-                      <div className="admin-form-inline">
-                        <label className="profilo-field">
-                          <span className="profilo-label">Valido fino al</span>
-                          <input
-                            className="profilo-input"
-                            type="date"
-                            value={rinnovoAl[c.cliente_id] ?? ''}
-                            onChange={(e) =>
-                              setRinnovoAl((m) => ({ ...m, [c.cliente_id]: e.target.value }))
-                            }
-                          />
-                        </label>
-                        <label className="profilo-field">
-                          <span className="profilo-label">Piano</span>
-                          <select
-                            className="profilo-input"
-                            value={rinnovoPiano[c.cliente_id] ?? ''}
-                            onChange={(e) =>
-                              setRinnovoPiano((m) => ({ ...m, [c.cliente_id]: e.target.value }))
-                            }
-                          >
-                            <option value="">— invariato —</option>
-                            {piani
-                              .filter((p) => p.attivo === true || p.attivo === 1)
-                              .map((p) => (
-                                <option key={p.piano_id} value={p.piano_id}>
-                                  {p.nome || p.piano_id}
-                                </option>
-                              ))}
-                          </select>
-                        </label>
-                        <button
-                          className="profilo-save"
-                          disabled={busy === kRinn || !(rinnovoAl[c.cliente_id] ?? '').trim()}
-                          onClick={() =>
-                            void azioneCliente(
-                              c.cliente_id,
-                              'rinnova',
-                              (rinnovoAl[c.cliente_id] ?? '').trim(),
-                              (rinnovoPiano[c.cliente_id] ?? '').trim() || undefined,
-                            )
-                          }
-                        >
-                          {busy === kRinn ? '…' : 'Applica'}
-                        </button>
-                      </div>
-                    )}
-                  </section>
-                )
-              })}
-            </div>
+            <section className="admin-card admin-clienti">
+              <div className="admin-clienti-toolbar">
+                <div className="admin-clienti-search">
+                  <input
+                    className="profilo-input"
+                    value={clienteRicerca}
+                    onChange={(e) => {
+                      setClienteRicerca(e.target.value)
+                      setClientePagina(1)
+                    }}
+                    placeholder="Cerca cliente per nome o ID…"
+                    type="search"
+                    autoComplete="off"
+                  />
+                  <select
+                    className="profilo-input"
+                    value={clienteStatoFiltro}
+                    onChange={(e) => {
+                      setClienteStatoFiltro(e.target.value as 'tutti' | 'attivi' | 'sospesi')
+                      setClientePagina(1)
+                    }}
+                  >
+                    <option value="tutti">Tutti i clienti</option>
+                    <option value="attivi">Solo attivi</option>
+                    <option value="sospesi">Solo sospesi</option>
+                  </select>
+                </div>
+                <span className="admin-clienti-count">
+                  {clientiFiltrati.length} di {clienti.length} clienti
+                </span>
+              </div>
+              {clientiFiltrati.length === 0 ? (
+                <div className="admin-empty">Nessun cliente corrisponde ai filtri.</div>
+              ) : (
+                <div className="admin-clienti-scroll">
+                  <table className="admin-clienti-table">
+                    <thead>
+                      <tr>
+                        <th scope="col">Cliente</th>
+                        <th scope="col">Stato</th>
+                        <th scope="col">Abbonamento</th>
+                        <th scope="col">Validità</th>
+                        <th scope="col">Azioni</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {clientiInPagina.map((c) => {
+                        const kSosp = `${c.cliente_id}:sospendi`
+                        const kRiatt = `${c.cliente_id}:riattiva`
+                        const kRinn = `${c.cliente_id}:rinnova`
+                        const kCliS = `${c.cliente_id}:cliente_sospende`
+                        const kCliA = `${c.cliente_id}:cliente_attiva`
+                        return (
+                          <Fragment key={c.cliente_id}>
+                            <tr>
+                              <td>
+                                <b>{c.nome || c.cliente_id}</b>
+                                <span className="entity-sub">{c.cliente_id}</span>
+                              </td>
+                              <td>
+                                <span className={`admin-pill ${c.stato === 'attivo' ? 'ok' : 'bad'}`}>
+                                  {c.stato === 'attivo' ? 'Attivo' : 'Sospeso'}
+                                </span>
+                              </td>
+                              <td>
+                                <span className={`admin-pill ${c.abbonamento_attivo ? 'ok' : 'warn'}`}>
+                                  {c.abbonamento_attivo ? 'Attivo' : 'Non attivo'}
+                                </span>
+                                <span className="admin-clienti-piano">{c.piano_id ?? 'Nessuno'}</span>
+                              </td>
+                              <td className="admin-clienti-date">
+                                {c.valido_dal && c.valido_al ? `${c.valido_dal} → ${c.valido_al}` : '—'}
+                              </td>
+                              <td>
+                                <div className="admin-clienti-actions">
+                                  {rinnovoAperto === c.cliente_id ? (
+                                    <button className="etl-btn" onClick={() => setRinnovoAperto(null)}>
+                                      Annulla
+                                    </button>
+                                  ) : (
+                                    <button
+                                      className="etl-btn"
+                                      disabled={busy === kRinn}
+                                      title="Rinnova l'abbonamento"
+                                      onClick={() => {
+                                        setRinnovoAperto(c.cliente_id)
+                                        setRinnovoAl((m) => ({
+                                          ...m,
+                                          [c.cliente_id]: c.valido_al ?? new Date().toISOString().slice(0, 10),
+                                        }))
+                                        setRinnovoPiano((m) => ({ ...m, [c.cliente_id]: c.piano_id ?? '' }))
+                                      }}
+                                    >
+                                      Rinnova
+                                    </button>
+                                  )}
+                                  {c.stato_abb === 'attivo' || c.abbonamento_attivo ? (
+                                    <button
+                                      className="etl-btn"
+                                      disabled={busy === kSosp}
+                                      title="Sospendi l'abbonamento"
+                                      onClick={() => void azioneCliente(c.cliente_id, 'sospendi')}
+                                    >
+                                      {busy === kSosp ? '…' : 'Abb.'}
+                                    </button>
+                                  ) : (
+                                    <button
+                                      className="etl-btn"
+                                      disabled={busy === kRiatt}
+                                      title="Riattiva l'abbonamento"
+                                      onClick={() => void azioneCliente(c.cliente_id, 'riattiva')}
+                                    >
+                                      {busy === kRiatt ? '…' : 'Riabb.'}
+                                    </button>
+                                  )}
+                                  {c.stato === 'attivo' ? (
+                                    <button
+                                      className="etl-btn danger"
+                                      disabled={busy === kCliS}
+                                      title="Sospendi il cliente"
+                                      onClick={() => void azioneCliente(c.cliente_id, 'cliente_sospende')}
+                                    >
+                                      {busy === kCliS ? '…' : 'Sospendi'}
+                                    </button>
+                                  ) : (
+                                    <button
+                                      className="etl-btn"
+                                      disabled={busy === kCliA}
+                                      title="Riattiva il cliente"
+                                      onClick={() => void azioneCliente(c.cliente_id, 'cliente_attiva')}
+                                    >
+                                      {busy === kCliA ? '…' : 'Riattiva'}
+                                    </button>
+                                  )}
+                                </div>
+                              </td>
+                            </tr>
+                            {rinnovoAperto === c.cliente_id && (
+                              <tr className="admin-clienti-rinnovo">
+                                <td colSpan={5}>
+                                  <div className="admin-form-inline">
+                                    <label className="profilo-field">
+                                      <span className="profilo-label">Valido fino al</span>
+                                      <input
+                                        className="profilo-input"
+                                        type="date"
+                                        value={rinnovoAl[c.cliente_id] ?? ''}
+                                        onChange={(e) =>
+                                          setRinnovoAl((m) => ({ ...m, [c.cliente_id]: e.target.value }))
+                                        }
+                                      />
+                                    </label>
+                                    <label className="profilo-field">
+                                      <span className="profilo-label">Piano</span>
+                                      <select
+                                        className="profilo-input"
+                                        value={rinnovoPiano[c.cliente_id] ?? ''}
+                                        onChange={(e) =>
+                                          setRinnovoPiano((m) => ({ ...m, [c.cliente_id]: e.target.value }))
+                                        }
+                                      >
+                                        <option value="">— invariato —</option>
+                                        {piani
+                                          .filter((p) => p.attivo === true || p.attivo === 1)
+                                          .map((p) => (
+                                            <option key={p.piano_id} value={p.piano_id}>
+                                              {p.nome || p.piano_id}
+                                            </option>
+                                          ))}
+                                      </select>
+                                    </label>
+                                    <button
+                                      className="profilo-save"
+                                      disabled={busy === kRinn || !(rinnovoAl[c.cliente_id] ?? '').trim()}
+                                      onClick={() =>
+                                        void azioneCliente(
+                                          c.cliente_id,
+                                          'rinnova',
+                                          (rinnovoAl[c.cliente_id] ?? '').trim(),
+                                          (rinnovoPiano[c.cliente_id] ?? '').trim() || undefined,
+                                        )
+                                      }
+                                    >
+                                      {busy === kRinn ? '…' : 'Applica'}
+                                    </button>
+                                  </div>
+                                </td>
+                              </tr>
+                            )}
+                          </Fragment>
+                        )
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+              {pagineClienti > 1 && (
+                <div className="admin-clienti-pager">
+                  <button
+                    className="etl-btn"
+                    disabled={paginaClientiAttuale === 1}
+                    onClick={() => setClientePagina(paginaClientiAttuale - 1)}
+                  >
+                    ← Precedente
+                  </button>
+                  <span>Pagina {paginaClientiAttuale} di {pagineClienti}</span>
+                  <button
+                    className="etl-btn"
+                    disabled={paginaClientiAttuale === pagineClienti}
+                    onClick={() => setClientePagina(paginaClientiAttuale + 1)}
+                  >
+                    Successiva →
+                  </button>
+                </div>
+              )}
+            </section>
           </>
         ) : (
           <>

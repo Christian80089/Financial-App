@@ -2346,6 +2346,17 @@ def admin_utenti(request: Request):
         )
     except Exception as exc:
         raise _internal_error("Errore lettura piani", exc)
+    # Statement execution restituisce i BOOLEAN come stringhe JSON ("true"/"false").
+    # Normalizziamoli per il frontend: una stringa non vuota "false" è truthy in JS
+    # e causerebbe lo stato "Sospeso" anche per account attivi.
+    for r in righe:
+        r["accesso_esterno"] = r["accesso_esterno"] == "true"
+        r["bloccato"] = r["bloccato"] == "true"
+        r["abbonamento_attivo"] = r["abbonamento_attivo"] == "true"
+    for c in clienti:
+        c["abbonamento_attivo"] = c["abbonamento_attivo"] == "true"
+    for p in piani:
+        p["attivo"] = p["attivo"] == "true"
     return {
         "righe": righe,
         "n": len(righe),
@@ -2362,13 +2373,31 @@ def admin_crea_cliente(request: Request, payload: dict[str, Any]):
     account iniziale. Il catalogo deve essere già predisposto: l'onboarding
     delle fonti e delle tabelle curate rimane un passaggio separato."""
     admin = _require_admin(request)
-    cliente_id = str(payload.get("cliente_id") or "").strip().lower()
     nome = str(payload.get("nome") or "").strip()
     uc_catalog = str(payload.get("uc_catalog") or "").strip().lower()
     identita = str(payload.get("identita") or "").strip().lower()
     password = payload.get("password")
     valid_al = str(payload.get("valido_al") or "").strip()
-    if not cliente_id or not all(x.isalnum() or x in "-_" for x in cliente_id):
+    # L'ID è di sistema: se assente, deriva dal nome e si disambigua con -2, -3…
+    slug = re.sub(r"-+", "-", re.sub(r"[^a-z0-9]+", "-", unicodedata.normalize(
+        "NFKD", nome).encode("ascii", "ignore").decode("ascii").lower()
+    )).strip("-")
+    base_id = ("cliente-" + slug)[:60] if slug else "cliente"
+    try:
+        usati = {r["cliente_id"] for r in run_query(
+            f"SELECT cliente_id FROM {CONFIG_SCHEMA}.clienti"
+        )}
+    except Exception as exc:
+        raise _internal_error("Errore generazione ID cliente", exc)
+    cliente_id = base_id
+    for n in range(2, 101):
+        if cliente_id not in usati:
+            break
+        cliente_id = f"{base_id}-{n}"
+    else:
+        raise HTTPException(status_code=409, detail="impossibile generare un ID cliente univoco")
+    if not all(x.isalnum() or x in "-_" for x in cliente_id):
+
         raise HTTPException(
             status_code=400,
             detail="cliente_id non valido: usa lettere, cifre, - o _",

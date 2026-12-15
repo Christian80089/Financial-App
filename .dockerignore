@@ -1,0 +1,13 @@
+.env
+.env.*
+node_modules
+frontend/node_modules
+backend/static
+backend/__pycache__
+backend/app_diagnostics.log
+data
+.git
+.venv
+__pycache__
+*.pyc
+*.log
