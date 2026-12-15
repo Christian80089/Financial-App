@@ -7152,7 +7152,23 @@ function App() {
   const [profiloOpen, setProfiloOpen] = useState(false)
   const [hasProfilo, setHasProfilo] = useState(false)
   const [menuOpen, setMenuOpen] = useState(false)
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
   const [abbonamento, setAbbonamento] = useState<AbbonamentoStato | null>(null)
+
+  // Navigazione mobile: il menu resta un pannello a scomparsa e non scorre
+  // il contenuto sotto il vetro. Escape e overlay hanno lo stesso effetto.
+  useEffect(() => {
+    if (!mobileMenuOpen) return
+    document.body.style.overflow = 'hidden'
+    const chiudi = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMobileMenuOpen(false)
+    }
+    window.addEventListener('keydown', chiudi)
+    return () => {
+      document.body.style.overflow = ''
+      window.removeEventListener('keydown', chiudi)
+    }
+  }, [mobileMenuOpen])
 
   // Un run ETL con nuovi dati invalida la cache lato client: la dashboard
   // rimontata non deve mostrare il payload precedente.
@@ -7278,7 +7294,25 @@ function App() {
 
   return (
     <div className="shell">
-      <aside className={`sidebar${collapsed ? ' sidebar-collapsed' : ''}`}>
+      <header className="mobile-shell-bar">
+        <span className="mobile-brand">🪙 Finanze</span>
+        <button
+          type="button"
+          className="mobile-menu-btn"
+          aria-label="Apri menu di navigazione"
+          aria-expanded={mobileMenuOpen}
+          onClick={() => setMobileMenuOpen(true)}
+        >
+          ☰
+        </button>
+      </header>
+      {mobileMenuOpen && (
+        <div className="mobile-menu-overlay" onClick={() => setMobileMenuOpen(false)} aria-hidden="true" />
+      )}
+      <aside
+        className={`sidebar${collapsed ? ' sidebar-collapsed' : ''}${mobileMenuOpen ? ' mobile-open' : ''}`}
+        onClickCapture={() => setMobileMenuOpen(false)}
+      >
         <div className="sidebar-header">
           <span className="sidebar-logo">🪙</span>
           <span className="sidebar-title">Finanze</span>

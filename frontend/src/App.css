@@ -905,6 +905,12 @@ td .pwd-field {
   min-width: 0;
 }
 
+/* --- Navigazione mobile-first --- */
+.mobile-shell-bar,
+.mobile-menu-overlay {
+  display: none;
+}
+
 /* Paginazione della tabella movimenti (estratti conto) */
 .pagination {
   display: flex;
@@ -2368,6 +2374,172 @@ select:focus-visible {
 }
 
 @media (max-width: 768px) {
+  .shell {
+    display: block;
+    min-height: 100dvh;
+    padding: 0 0 env(safe-area-inset-bottom);
+  }
+
+  .mobile-shell-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    position: sticky;
+    top: 0;
+    z-index: 140;
+    padding: 10px 14px calc(10px + env(safe-area-inset-top));
+    background: rgba(255, 255, 255, 0.88);
+    backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--line);
+  }
+
+  .mobile-brand {
+    font-weight: 700;
+    color: var(--ink);
+    letter-spacing: -0.01em;
+  }
+
+  .mobile-menu-btn {
+    width: 44px;
+    height: 44px;
+    border: 1px solid #c7d2fe;
+    background: #eef2ff;
+    color: var(--ink);
+    border-radius: 12px;
+    font-size: 1.15rem;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .mobile-menu-overlay {
+    display: block;
+    position: fixed;
+    inset: 0;
+    background: rgba(15, 23, 42, 0.55);
+    backdrop-filter: blur(3px);
+    z-index: 170;
+  }
+
+  .sidebar {
+    position: fixed;
+    top: 0;
+    left: 0;
+    width: min(292px, 84vw);
+    height: 100dvh;
+    z-index: 190;
+    transform: translateX(-104%);
+    transition: transform 0.25s cubic-bezier(0.22, 1, 0.36, 1);
+    box-shadow: 18px 0 48px rgba(15, 23, 42, 0.35);
+    padding: 18px 14px calc(18px + env(safe-area-inset-bottom));
+  }
+
+  .sidebar.mobile-open {
+    transform: translateX(0);
+  }
+
+  .sidebar-header {
+    padding: 4px 2px 12px;
+  }
+
+  .sidebar-toggle {
+    width: 36px;
+    height: 36px;
+  }
+
+  .nav-item {
+    min-height: 46px;
+    padding: 12px;
+    font-size: 0.95rem;
+  }
+
+  .nav-group-items .nav-item {
+    min-height: 44px;
+  }
+
+  /* Anche se il pannello desktop era compresso, su mobile si usano etichette e
+     icone insieme: il menu resta chiaro e i target restano facili da premere. */
+  .sidebar-collapsed .sidebar-title,
+  .sidebar-collapsed .nav-label {
+    display: initial;
+  }
+  .sidebar-collapsed .sidebar-header {
+    justify-content: flex-start;
+  }
+  .sidebar-collapsed .sidebar-toggle {
+    margin-left: auto;
+  }
+  .sidebar-collapsed .nav-item {
+    justify-content: flex-start;
+    padding: 12px;
+  }
+
+  .content {
+    width: 100%;
+  }
+
+  .app {
+    padding: 14px;
+  }
+
+  .topbar h1 {
+    font-size: 1.35rem;
+    line-height: 1.25;
+  }
+
+  .filters {
+    padding: 12px;
+    overflow-x: auto;
+  }
+
+  .chip,
+  .page-btn {
+    min-height: 40px;
+  }
+
+  .etl-modal {
+    width: 94vw;
+    max-height: 92dvh;
+    padding: 18px;
+    overflow-y: auto;
+  }
+
+  .etl-modal-wide {
+    width: 94vw;
+  }
+
+  .admin-header {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+  }
+
+  .admin-tabs {
+    overflow-x: auto;
+    white-space: nowrap;
+    padding-top: 12px;
+  }
+
+  .admin-clienti-search {
+    overflow-x: auto;
+    padding-bottom: 4px;
+  }
+
+  .admin-clienti-scroll {
+    border-radius: 10px;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .admin-clienti-table {
+    min-width: 640px;
+  }
+
+  .admin-clienti-actions .etl-btn {
+    min-height: 40px;
+  }
+
   .admin-header,
   .admin-tabs {
     padding-left: 16px;
@@ -2380,6 +2552,24 @@ select:focus-visible {
   .admin-empty {
     margin-left: 16px;
     margin-right: 16px;
+  }
+}
+
+@media (max-width: 480px) {
+  .app {
+    padding: 10px;
+  }
+
+  .admin-clienti-search .profilo-input:first-child {
+    flex: 0 0 240px;
+  }
+
+  .admin-card,
+  .admin-card-list,
+  .admin-alert,
+  .admin-empty {
+    margin-left: 10px;
+    margin-right: 10px;
   }
 }
 
