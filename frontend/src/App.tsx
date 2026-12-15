@@ -1,550 +1,41 @@
-import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
+import React, { Fragment, useEffect, useMemo, useRef, useState } from 'react'
+import { Bar, Doughnut, Line } from './charts'
+import type { ChartData, ChartOptions } from './charts'
 import {
-  Chart as ChartJS,
-  CategoryScale,
-  LinearScale,
-  PointElement,
-  LineElement,
-  BarElement,
-  ArcElement,
-  BarController,
-  LineController,
-  DoughnutController,
-  Title,
-  Tooltip,
-  Legend,
-} from 'chart.js'
-import { Bar, Doughnut, Line } from 'react-chartjs-2'
-import type { ChartData, ChartOptions } from 'chart.js'
+  clearClientCache,
+  deleteClientCache,
+  ensureClientCache,
+  loadCachedJson,
+} from './lib/clientCache'
+import { Select } from './components/Select'
+import type {
+  ApiResponse,
+  Bolletta,
+  EstrattiContoResponse,
+  Movimento,
+  StipendioResponse,
+  Voce,
+  VocePaga,
+} from './types'
+import {
+  catColorOf,
+  eur,
+  decFmt,
+  dateFmt,
+  granKey,
+  granLabel,
+  kwhFmt,
+  MESI,
+  meseDi,
+  monthLabel,
+  num,
+  oreFmt,
+  PALETTE,
+  smcFmt,
+  stipendioPeriodoLabel,
+} from './lib/format'
+import type { Gran } from './lib/format'
 import './App.css'
-
-ChartJS.register(
-  CategoryScale,
-  LinearScale,
-  PointElement,
-  LineElement,
-  BarElement,
-  ArcElement,
-  BarController,
-  LineController,
-  DoughnutController,
-  Title,
-  Tooltip,
-  Legend,
-)
-
-// Cache client dei payload di sola lettura (TTL allineato ai 5 minuti della
-// cache backend): un switch mostra subito il valore precedente e
-// l'aggiornamento prosegue in background. Le mutazioni e
-// i run ETL invalidano le chiavi interessate, evitando dati obsoleti critici.
-const CLIENT_CACHE_TTL_MS = 5 * 60 * 1000
-const clientCache = new Map<string, { value: unknown; expiresAt: number }>()
-const clientInflight = new Map<string, Promise<unknown>>()
-
-const readClientCache = <T,>(url: string): T | undefined =>
-  clientCache.get(url)?.value as T | undefined
-
-const putClientCache = (url: string, value: unknown): void => {
-  clientCache.set(url, { value, expiresAt: Date.now() + CLIENT_CACHE_TTL_MS })
-}
-
-const deleteClientCache = (url: string): void => {
-  clientCache.delete(url)
-  clientInflight.delete(url)
-}
-
-const clearClientCache = (): void => {
-  clientCache.clear()
-  clientInflight.clear()
-}
-
-async function responseJson<T>(url: string): Promise<T> {
-  const r = await fetch(url)
-  if (r.status === 429) {
-    const j: RefreshLimitBody = await r.json().catch(() => ({}))
-    throw new RefreshLimitReached(j?.detail?.attesa_sec ?? 30 * 60)
-  }
-  if (!r.ok) throw new Error(`API error ${r.status}`)
-  return r.json() as Promise<T>
-}
-
-// Fresh hit = nessuna rete; stale hit = una sola richiesta di aggiornamento.
-async function ensureClientCache<T>(url: string): Promise<T> {
-  const cached = clientCache.get(url)
-  if (cached && cached.expiresAt > Date.now()) return cached.value as T
-  const inflight = clientInflight.get(url)
-  if (inflight) return inflight as Promise<T>
-  const request = responseJson<T>(url)
-    .then((json) => {
-      putClientCache(url, json)
-      return json
-    })
-    .finally(() => clientInflight.delete(url))
-  clientInflight.set(url, request)
-  return request
-}
-
-async function loadCachedJson<T>(
-  url: string,
-  cachedUrl: string,
-  setData: (value: T) => void,
-  setLoading: (value: boolean) => void,
-  setError: (value: string | null) => void,
-  refresh = false,
-): Promise<void> {
-  if (!refresh) {
-    const cached = readClientCache<T>(cachedUrl)
-    if (cached) {
-      setData(cached)
-      setLoading(false)
-      setError(null)
-      void ensureClientCache<T>(cachedUrl).then(setData).catch(() => {})
-      return
-    }
-  }
-  setLoading(true)
-  setError(null)
-  try {
-    const json = refresh ? await responseJson<T>(url) : await ensureClientCache<T>(cachedUrl)
-    if (refresh) putClientCache(cachedUrl, json)
-    setData(json)
-    setLoading(false)
-  } catch (e) {
-    if (e instanceof RefreshLimitReached) {
-      const json = await ensureClientCache<T>(cachedUrl)
-      setData(json)
-      setLoading(false)
-      setError(null)
-      return
-    }
-    console.error('Error:', e)
-    setError(String(e))
-    setLoading(false)
-  }
-}
-
-// Selettore custom: pannello sovrapposto, ARIA e scrollbar coerenti con
-// l'interfaccia (il popup nativo dei select non è stilabile).
-function Select({
-  value,
-  options,
-  onChange,
-  ariaLabel,
-}: {
-  value: string | number
-  options: { value: string | number; label: string }[]
-  onChange: (value: string | number) => void
-  ariaLabel: string
-}) {
-  const [open, setOpen] = useState(false)
-  const ref = useRef<HTMLDivElement>(null)
-  const selected = options.find((o) => String(o.value) === String(value))
-
-  useEffect(() => {
-    if (!open) return
-    const onPointerDown = (e: MouseEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false)
-    }
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false)
-    }
-    document.addEventListener('mousedown', onPointerDown)
-    document.addEventListener('keydown', onKeyDown)
-    return () => {
-      document.removeEventListener('mousedown', onPointerDown)
-      document.removeEventListener('keydown', onKeyDown)
-    }
-  }, [open])
-
-  return (
-    <div className="select" ref={ref}>
-      <button
-        type="button"
-        className="select-trigger"
-        aria-haspopup="listbox"
-        aria-expanded={open}
-        aria-label={ariaLabel}
-        onClick={() => setOpen((v) => !v)}
-      >
-        <span>{selected?.label ?? '—'}</span>
-        <svg viewBox="0 0 12 12" aria-hidden="true">
-          <path d="M2.5 4.5 6 8l3.5-3.5" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
-        </svg>
-      </button>
-      {open && (
-        <ul className="select-menu" role="listbox" aria-label={ariaLabel}>
-          {options.map((o) => (
-            <li key={String(o.value)}>
-              <button
-                type="button"
-                role="option"
-                aria-selected={selected?.value === o.value}
-                className={String(o.value) === String(value) ? 'selected' : ''}
-                onClick={() => {
-                  onChange(o.value)
-                  setOpen(false)
-                }}
-              >
-                {o.label}
-              </button>
-            </li>
-          ))}
-        </ul>
-      )}
-    </div>
-  )
-}
-
-// Valori dentro le fette della ciambella SOLO se lo spazio radiale e angolare
-// è sufficiente (attivato per dataset con sliceValues=true).
-const sliceValueLabels = {
-  id: 'sliceValueLabels',
-  afterDatasetsDraw(chart: any) {
-    if (chart?.data?.datasets?.[0]?.sliceValues !== true) return
-    const ctx = chart.ctx
-    const meta = chart.getDatasetMeta(0)
-    if (!ctx || !meta?.data?.length) return
-    const values = chart.data.datasets[0].data as number[]
-    meta.data.forEach((element: any, i: number) => {
-      const value = values?.[i]
-      if (!Number.isFinite(value) || value <= 0) return
-      const { startAngle, endAngle, innerR, outerR, x, y } = element ?? {}
-      if (![startAngle, endAngle, innerR, outerR, x, y].every(Number.isFinite)) return
-      const start = startAngle
-      const end = endAngle
-      const midR = (innerR + outerR) / 2
-      const span = Math.abs(end - start)
-      const label = eur(value)
-      ctx.font = '600 11px Segoe UI, system-ui, sans-serif'
-      ctx.textAlign = 'center'
-      ctx.textBaseline = 'middle'
-      const width = ctx.measureText(label).width
-      // L'etichetta deve stare sia lungo il raggio sia lungo l'arco centrale.
-      if (outerR - innerR < width + 12 || span * midR < width + 10) return
-      const midAngle = (start + end) / 2
-      const px = x + Math.cos(midAngle) * midR
-      const py = y + Math.sin(midAngle) * midR
-      ctx.fillStyle = 'rgba(17,24,39,0.85)'
-      ctx.fillText(label, px, py)
-    })
-  },
-}
-ChartJS.register(sliceValueLabels)
-
-interface Bolletta {
-  file_path: string
-  file_name: string
-  fornitore: string
-  numero_fattura: string
-  codice_fornitura: string
-  codice_pod: string
-  indirizzo_fatturazione: string
-  data_fattura: string | null
-  periodo_inizio: string | null
-  periodo_fine: string | null
-  data_scadenza_pagamento: string | null
-  data_scadenza_offerta: string | null
-  importo_totale_da_pagare_eur: number | string | null
-  // campi specifici luce
-  potenza_impegnata_kw?: number | string | null
-  consumo_fatturato_kwh?: number | null
-  consumo_annuo_kwh?: number | null
-  // campi specifici gas
-  categoria_uso?: string | null
-  matricola_contatore?: string | null
-  consumo_fatturato_effettivo_smc?: number | string | null
-  consumo_fatturato_stimato_smc?: number | string | null
-  consumo_annuo_stimato_smc?: number | string | null
-  // campi specifici acqua
-  tipologia_fattura?: string | null
-  tipologia_tariffa?: string | null
-  consumo_fatturato_effettivo_mc?: number | string | null
-  consumo_fatturato_stimato_mc?: number | string | null
-  consumo_totale_fatturato_mc?: number | string | null
-  consumo_medio_annuo_stimato_mc?: number | string | null
-  // campi specifici TARI (numero_avviso e data_avviso arrivano dal backend
-  // aliasati come numero_fattura / data_fattura)
-  codice_utenza?: string | null
-  indirizzo_immobile?: string | null
-  categoria_utenza?: string | null
-  dati_catastali?: string | null
-  riduzioni?: string | null
-  anno_riferimento?: number | null
-  giorni?: number | null
-  superficie_mq?: number | null
-  numero_rate?: number | null
-  quota_tari_eur?: number | string | null
-  quota_tefa_eur?: number | string | null
-  // campi specifici condominio (data_documento e gestione_periodo_* arrivano dal
-  // backend aliasati come data_fattura / periodo_inizio / periodo_fine)
-  ente?: string | null
-  amministratore?: string | null
-  condominio_indirizzo?: string | null
-  unita_immobiliare_codice?: string | null
-  tipo_documento?: string | null
-  gestione_tipo?: string | null
-  // campi specifici ACI (data_versamento e data_scadenza_bollo arrivano dal
-  // backend aliasati come data_fattura / data_scadenza_pagamento)
-  targa?: string | null
-  tipo_veicolo?: string | null
-  alimentazione?: string | null
-  classe_ambientale?: string | null
-  potenza_kw?: number | null
-  destinazione_uso?: string | null
-  causale_versamento?: string | null
-  regione?: string | null
-  ufficio_esattore?: string | null
-  identificativo_bollo?: string | null
-  data_immatricolazione?: string | null
-  validita_mesi?: number | null
-  tassa_eur?: number | string | null
-  sanzioni_eur?: number | string | null
-  interessi_eur?: number | string | null
-  // campi specifici internet
-  tipo_servizio?: string | null
-  indirizzo_fornitura?: string | null
-  // campi specifici assicurazioni (numero_documento e data_documento arrivano
-  // dal backend aliasati come numero_fattura / data_fattura)
-  tipo_polizza?: string | null
-  numero_polizza?: string | null
-  frequenza_pagamento?: string | null
-  data_effetto?: string | null
-  data_scadenza?: string | null
-  nome_offerta: string | null
-  metodo_pagamento: string | null
-  mercato: string | null
-  tipologia_cliente: string | null
-  // Flag qualità sui campi obbligatori (calcolato in NB01, propagato alle
-  // tabelle cur da NB02): false = campi mandatory mancanti nell'estrazione.
-  mandatory_ok?: boolean | null
-  mandatory_missing?: string | null
-  // Stato di revisione (gate bloccante): confermato | rigettato | da_revisionare,
-  // con chi e quando (da /api/bollette via staging.revisioni_documenti).
-  stato_revisione?: string | null
-  confermato_da?: string | null
-  confermato_at?: string | null
-  // Business key del documento (identità di business: revisioni e anomalie).
-  bk?: string | null
-  // Stato di pagamento impostato dall'utente (da_pagare | pagato_dichiarato |
-  // pagato_verificato, default da_pagare) e data di pagamento dichiarata.
-  stato_pagamento?: string | null
-  data_pagamento?: string | null
-}
-
-interface Voce {
-  file_path: string
-  fornitore: string
-  numero_fattura: string
-  data_fattura: string | null
-  voce_ordine: number | null
-  descrizione: string | null
-  importo_eur: number | string | null
-  quantita: string | null
-}
-
-interface ApiResponse {
-  header: Bolletta[]
-  dettaglio: Voce[]
-  generated_at: string
-}
-
-interface BustaPaga {
-  file_path: string
-  file_name: string
-  datore_lavoro: string
-  azienda: string | null
-  mese_numero: number | null
-  anno: number | null
-  periodo_paga: string | null
-  periodo_data: string | null
-  ore_lavorate: number | string | null
-  ore_smart_working: number | string | null
-  ore_straordinarie: number | string | null
-  ore_ferie_residue: number | string | null
-  ore_permessi_residui: number | string | null
-  giorni_lavorati: number | null
-  giorni_retribuiti: number | null
-  retribuzione_mensile_eur: number | string | null
-  totale_competenze_eur: number | string | null
-  totale_ritenute_eur: number | string | null
-  netto_in_busta_eur: number | string | null
-  irpef_netta_mensile_eur: number | string | null
-  addizionale_regionale_eur: number | string | null
-  addizionale_comunale_eur: number | string | null
-  tfr_mese_eur: number | string | null
-  // Flag qualità sui campi obbligatori (calcolato in NB01, propagato alle
-  // tabelle cur da NB02): false = campi mandatory mancanti nell'estrazione.
-  mandatory_ok?: boolean | null
-  mandatory_missing?: string | null
-  // Stato di revisione (gate bloccante): confermato | rigettato | da_revisionare,
-  // con chi e quando (da /api/bollette via staging.revisioni_documenti).
-  stato_revisione?: string | null
-  confermato_da?: string | null
-  confermato_at?: string | null
-}
-
-interface VocePaga {
-  file_path: string
-  anno: number | null
-  mese_numero: number | null
-  voce_ordine: number | null
-  codice: string | null
-  descrizione: string | null
-  ore_o_giorni: number | string | null
-  dato_base: number | string | null
-  importo_figurativo_eur: number | string | null
-  ritenuta_eur: number | string | null
-  competenza_eur: number | string | null
-}
-
-interface StipendioResponse {
-  header: BustaPaga[]
-  dettaglio: VocePaga[]
-  generated_at: string
-}
-
-// Estratti conto (ING Conto Corrente Arancio): header = un estratto,
-// dettaglio = un movimento (uscita o entrata).
-interface EstrattoConto {
-  file_path: string
-  file_name: string
-  fornitore: string
-  banca: string | null
-  tipo_conto: string | null
-  frequenza: string | null
-  data_riferimento: string | null
-  data_inizio_movimenti: string | null
-  data_fine_movimenti: string | null
-  saldo_iniziale_eur: number | string | null
-  saldo_finale_eur: number | string | null
-  n_movimenti: number | null
-  // Flag qualità sui campi obbligatori (vedi Bolletta/BustaPaga).
-  mandatory_ok?: boolean | null
-  mandatory_missing?: string | null
-  // Stato di revisione (gate bloccante): confermato | rigettato | da_revisionare.
-  stato_revisione?: string | null
-  confermato_da?: string | null
-  confermato_at?: string | null
-}
-
-interface Movimento {
-  file_path: string
-  fornitore: string
-  data_riferimento: string | null
-  movimento_ordine: number | null
-  data_operazione: string | null
-  data_valuta: string | null
-  uscita_eur: number | string | null
-  entrata_eur: number | string | null
-  descrizione: string | null
-}
-
-interface EstrattiContoResponse {
-  header: EstrattoConto[]
-  dettaglio: Movimento[]
-  generated_at: string
-}
-
-const PALETTE = ['#ff6384', '#36a2eb', '#ffce56', '#4bc0c0', '#9966ff']
-
-const num = (v: number | string | null | undefined): number =>
-  v === null || v === undefined ? 0 : typeof v === 'number' ? v : parseFloat(v) || 0
-
-const eur = (v: number): string =>
-  new Intl.NumberFormat('it-IT', { style: 'currency', currency: 'EUR' }).format(v)
-
-// Numeri decimali con separatore italiano (virgola), es. 10,87 — per i KPI di
-// prezzo medio e le colonne prezzo in tabella: MASSIMO 2 cifre decimali dopo
-// la virgola (10,868 → 10,87)
-const decFmt = (v: number, decimals = 2): string =>
-  new Intl.NumberFormat('it-IT', { minimumFractionDigits: decimals, maximumFractionDigits: decimals }).format(v)
-
-const kwhFmt = (v: number): string => new Intl.NumberFormat('it-IT').format(Math.round(v))
-
-const smcFmt = (v: number): string =>
-  new Intl.NumberFormat('it-IT', { maximumFractionDigits: 1 }).format(v)
-
-const dateFmt = (s: string | null): string =>
-  s
-    ? new Date(s).toLocaleDateString('it-IT', { day: '2-digit', month: 'short', year: 'numeric' })
-    : '—'
-
-const monthLabel = (key: string): string => {
-  const [y, m] = key.split('-')
-  return `${m}/${y.slice(2)}`
-}
-
-const MESI = [
-  'Gennaio', 'Febbraio', 'Marzo', 'Aprile', 'Maggio', 'Giugno',
-  'Luglio', 'Agosto', 'Settembre', 'Ottobre', 'Novembre', 'Dicembre',
-]
-
-// Etichetta compatta per il trend stipendio: '11/26'. Tredicesima e
-// quattordicesima rientrano nei mesi di dicembre e giugno (vedi meseDi).
-const stipendioPeriodoLabel = (key: string): string => {
-  const [y, m] = key.split('-')
-  return `${m}/${y.slice(2)}`
-}
-
-// Tredicesima (mese 13) e quattordicesima (mese 14) rientrano rispettivamente
-// nei mesi di dicembre (12) e giugno (6): nel trend si sommano a quei mesi e
-// nella tabella le buste sono ordinate accanto ad essi. NB: i valori numerici
-// dall'API arrivano come stringhe JSON, quindi il confronto passa per Number().
-const meseDi = (m: number | string): number => {
-  const n = Number(m)
-  return n === 13 ? 12 : n === 14 ? 6 : n
-}
-
-const oreFmt = (v: number): string =>
-  new Intl.NumberFormat('it-IT', { maximumFractionDigits: 1 }).format(v)
-
-// Chiave del trimestre per gli estratti conto (es. 2025-3), usata dalla
-// granularità 'trimestre' di granKey qui sotto.
-const trimestreKey = (iso: string): string => {
-  const d = new Date(iso)
-  return `${d.getFullYear()}-${Math.floor(d.getMonth() / 3)}`
-}
-
-// Granularità del trend degli estratti conto: da giorno fino ad anno.
-type Gran = 'giorno' | 'mese' | 'trimestre' | 'anno'
-
-// Chiave del bucket del trend alla granularità scelta; l'ordinamento
-// lessicografico della chiave coincide con quello cronologico.
-const granKey = (iso: string, gran: Gran): string => {
-  if (gran === 'anno') return String(new Date(iso).getFullYear())
-  if (gran === 'mese') {
-    const d = new Date(iso)
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
-  }
-  if (gran === 'trimestre') return trimestreKey(iso)
-  return iso.slice(0, 10) // giorno: YYYY-MM-DD
-}
-
-// Etichetta compatta del bucket a partire dalla chiave: 28/11/26 (giorno),
-// 11/26 (mese), T4 25 (trimestre), 2025 (anno).
-const granLabel = (key: string, gran: Gran): string => {
-  if (gran === 'anno') return key
-  if (gran === 'mese') return monthLabel(key)
-  if (gran === 'trimestre') {
-    const [y, q] = key.split('-')
-    return `T${Number(q) + 1} ${y.slice(2)}`
-  }
-  const [y, m, d] = key.split('-')
-  return `${d}/${m}/${y.slice(2)}`
-}
-
-// Palette per le categorie di movimento degli estratti conto; il colore è
-// deterministico dalla categoria (stesso colore in badge e ciambella).
-const EC_PALETTE = [
-  '#ff6384', '#36a2eb', '#ffce56', '#4bc0c0', '#9966ff',
-  '#ff9f40', '#4dc3a7', '#a78bfa', '#f7786b',
-]
-
-const catColorOf = (cat: string): string => {
-  let h = 0
-  for (let i = 0; i < cat.length; i++) h = (h * 31 + cat.charCodeAt(i)) >>> 0
-  return EC_PALETTE[h % EC_PALETTE.length]
-}
 
 type Tipo =
   | 'overview'
@@ -791,23 +282,6 @@ function Chip({
       {children}
     </button>
   )
-}
-
-// --- Refresh manuale (?refresh=true, bypassa la cache backend di 5 minuti):
-// dopo un run ETL l'aggiornamento delle pagine è automatico (il backend
-// invalida la cache delle fonti con nuovi dati), quindi non c'è più un
-// bottone manuale. Il parametro resta supportato: il backend limita i refresh
-// manuali a 5 ogni 30 minuti per utente e il 429 riporta l'attesa nel body.
-interface RefreshLimitBody {
-  detail?: { attesa_sec?: number }
-}
-
-class RefreshLimitReached extends Error {
-  attesaSec: number
-  constructor(attesaSec: number) {
-    super('limite refresh manuali raggiunto')
-    this.attesaSec = attesaSec
-  }
 }
 
 function Dashboard({ tipo }: { tipo: 'luce' | 'gas' | 'acqua' | 'tari' | 'condominio' | 'aci' | 'internet' | 'assicurazioni' }) {
@@ -3654,6 +3128,7 @@ function ScadenzePanel({
   }
 
   const elenco = (lista: ScadenzaRow[], fmtGiorni: (g: number) => string) => (
+    <div className="table-wrapper">
     <table className="rev-table">
       <thead>
         <tr>
@@ -3709,6 +3184,7 @@ function ScadenzePanel({
         })}
       </tbody>
     </table>
+    </div>
   )
 
   return (
@@ -5589,6 +5065,7 @@ function RevisionPanel({
             <div className="etl-done">✅ Nessun documento da revisionare.</div>
           ) : (
             <>
+              <div className="table-wrapper">
               <table className="rev-table">
                 <thead>
                   <tr>
@@ -5620,6 +5097,7 @@ function RevisionPanel({
                   ))}
                 </tbody>
               </table>
+              </div>
               <button className="etl-btn" disabled={busy} onClick={confermaTutti}>
                 ✓ Conferma tutti ({righe.length})
               </button>

@@ -1,7 +1,7 @@
 {
-  "name": "nodejs-fastapi-hello-world-app",
+  "name": "financial-app",
   "version": "1.0.0",
-  "description": "A simple Node.js + FastAPI hello world app for Databricks Apps",
+  "description": "Financial App: dashboard multi-cliente per bollette, stipendi, estratti conto e costi, basata su React, FastAPI e Unity Catalog",
   "private": true,
   "type": "module",
   "scripts": {
