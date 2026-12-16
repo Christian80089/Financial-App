@@ -5735,6 +5735,7 @@ function AdminUtentiPanel({ onExit }: { onExit: () => void }) {
   const [utentePagina, setUtentePagina] = useState(1)
   const [nuovoClienteNome, setNuovoClienteNome] = useState('')
   const [nuovoClienteCatalog, setNuovoClienteCatalog] = useState('')
+  const [nuovoClienteDrive, setNuovoClienteDrive] = useState('')
   const [nuovoClienteEmail, setNuovoClienteEmail] = useState('')
   const [nuovoClientePwd, setNuovoClientePwd] = useState('')
   const [showNuovoClientePwd, setShowNuovoClientePwd] = useState(false)
@@ -5931,6 +5932,7 @@ function AdminUtentiPanel({ onExit }: { onExit: () => void }) {
         body: JSON.stringify({
           nome: nuovoClienteNome.trim(),
           uc_catalog: nuovoClienteCatalog.trim(),
+          drive_connection: nuovoClienteDrive.trim() || null,
           identita: nuovoClienteEmail.trim() || null,
           password: nuovoClienteEmail.trim() ? nuovoClientePwd.trim() || null : null,
           valido_al: nuovoClienteAl,
@@ -5956,6 +5958,7 @@ function AdminUtentiPanel({ onExit }: { onExit: () => void }) {
       )
       setNuovoClienteNome('')
       setNuovoClienteCatalog('')
+      setNuovoClienteDrive('')
       setNuovoClienteEmail('')
       setNuovoClientePwd('')
       ricarica()
@@ -6155,6 +6158,15 @@ function AdminUtentiPanel({ onExit }: { onExit: () => void }) {
                     value={nuovoClienteCatalog}
                     onChange={(e) => setNuovoClienteCatalog(e.target.value)}
                     placeholder="workspace"
+                  />
+                </label>
+                <label className="profilo-field">
+                  <span className="profilo-label">Connessione Google Drive</span>
+                  <input
+                    className="profilo-input"
+                    value={nuovoClienteDrive}
+                    onChange={(e) => setNuovoClienteDrive(e.target.value)}
+                    placeholder="google_drive_connection_cliente"
                   />
                 </label>
                 <label className="profilo-field">

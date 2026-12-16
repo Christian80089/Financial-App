@@ -1,22 +1,21 @@
 # Dashboard Finanze (financial-app)
 
-App full-stack **React (TypeScript + Vite) + FastAPI** che visualizza bollette luce/gas/acqua/TARI, spese condominio, costi ACI, buste paga, estratti conto e una overview entrate/uscite. I PDF arrivano da cartelle **Google Drive** del cliente (o da upload diretto dall'app) e diventano dati query-ready tramite un pipeline ETL di 3 notebook Databricks. Progettata per girare sia su **Databricks Apps** sia su **qualsiasi altro hosting** (Docker, Kubernetes, VPS, PaaS).
+App full-stack **React (TypeScript + Vite) + FastAPI** che visualizza bollette luce/gas/acqua/TARI, spese condominio, costi ACI, buste paga, estratti conto e una overview entrate/uscite. I PDF arrivano dalle cartelle **Google Drive** del cliente e diventano dati query-ready tramite un pipeline ETL di 3 notebook Databricks. Progettata per girare sia su **Databricks Apps** sia su **qualsiasi altro hosting** (Docker, Kubernetes, VPS, PaaS).
 
 ## Funzionalità
 
 - **Pagine dashboard**: Overview (entrate/uscite, aggregazione per documento o voce), Bollette (luce, gas, acqua, TARI, condominio, ACI con filtro per targa), Stipendio, Estratti Conto (header + movimenti paginati, filtro IBAN/conto). Filtri per fornitore/gruppo, anno e periodo; drill-down documento → voci; link al PDF originale su Google Drive.
 - **Pannello ⚙️ Elaborazione** (pulsante in fondo alla sidebar, non più un pulsante Aggiorna per pagina):
-  - **1 · Carica nuovi PDF**: upload diretto dall'app (input file multiplo, scelta della fonte). I file finiscono nell'inbox di staging e vengono elaborati dal notebook 01 insieme a quelli di Google Drive. Un PDF il cui contenuto è già in tabella (stesso `content_hash`) viene rifiutato (409): ricaricare un documento non crea duplicati.
-  - **2 · Elabora (job ETL)**: selezione delle fonti da processare (Luce/Gas/Acqua/TARI/Condominio/ACI/Stipendio/Estratti Conto) e lancio del job **Framework ETL finanze**, che esegue in sequenza i notebook 01 → 02 → 03.
+  - **Elabora (job ETL)**: selezione delle fonti da processare (Luce/Gas/Acqua/TARI/Condominio/ACI/Stipendio/Estratti Conto) e lancio del job **Framework ETL finanze**, che esegue in sequenza i notebook 01 → 02 → 03.
   - **Barra di avanzamento**: polling dello stato del run con le 3 fasi (01 Estrazione, 02 Trasformazione, 03 View), percentuale e stato di ogni fase; al termine, il pulsante «Ricarica i dati» ricarica la pagina forzando il refresh delle cache backend (TTL 5 min).
 - **Robustezza**: navigazione derivata dal config del cliente con fallback + banner giallo se il config non è raggiungibile; errori 500 generici con error id correlabile ai log; health check «deep» (config + warehouse); fail-closed su config illeggibile (503, nessun tipo mostrato).
 
 ## Architettura
 
 ```
-Google Drive (cartelle del cliente)      Upload dall'app (inbox di staging)
-        |                                        POST /api/upload/{fonte}
-        v                                                |
+Google Drive (cartelle del cliente)
+        |
+        v
    +------------------------------------------------------------+
    | NB01 01_Estrazione_Raw: PDF -> tabelle raw (AI/parser)     |
    | NB02 02_Trasformazione_Cur: raw -> cur header/dettaglio     | <- Job "Framework ETL finanze"
@@ -33,7 +32,7 @@ Databricks (SQL warehouse + Unity Catalog)   oppure   DuckDB su parquet locali (
 Il backend dati è selezionato dalla variabile `DATA_BACKEND` (default **diverso per target di deploy**):
 
 - `databricks` (default in piattaforma: Databricks Apps e avvio locale senza env) — statement execution su SQL warehouse. Dentro Databricks Apps usa l'auth dell'app; da host esterno servono `DATABRICKS_HOST` + `DATABRICKS_TOKEN` (PAT con accesso alle tabelle) e `BOLLETTE_WAREHOUSE_ID`.
-- `local` (default nell'immagine Docker: il `Dockerfile` la imposta, container autonomo) — DuckDB sugli export parquet in `DATA_DIR` (default `./data`). Nessuna dipendenza da Databricks a runtime. Nota: in modalità `local` gli endpoint ETL (`/api/upload`, `/api/etl/runs`, `/api/etl/runs/{run_id}`) non sono disponibili (richiedono il backend Databricks).
+- `local` (default nell'immagine Docker: il `Dockerfile` la imposta, container autonomo) — DuckDB sugli export parquet in `DATA_DIR` (default `./data`). Nessuna dipendenza da Databricks a runtime. Nota: in modalità `local` gli endpoint ETL (`/api/etl/runs`, `/api/etl/runs/{run_id}`) non sono disponibili (richiedono il backend Databricks).
 
 > Per usare il container con backend `databricks`, imposta esplicitamente `-e DATA_BACKEND=databricks` e le variabili della Modalità B.
 
@@ -42,14 +41,12 @@ Il backend dati è selezionato dalla variabile `DATA_BACKEND` (default **diverso
 I tre notebook vivono nella folder `/Workspace/Users/<utente>/Framework/` e sono orchestrati dal job **«Framework ETL finanze»** (job id configurabile via `ETL_JOB_ID`, default `854037408981558`). Ogni task riceve i parametri del job tramite riferimenti dinamici `{{job.parameters.<nome>}}`.
 
 - **Parametri del job**: `catalog` (default `workspace`), `fonti` (default `luce,gas,acqua,tari,condominio,aci,stipendio,estratti_conto`), `full_rewrite` (default `no`). Dal frontend si lanciano solo le fonti selezionate.
-- **NB01 · 01_Estrazione_Raw** (widget `CATALOG`, `FONTI` multiselect, `REPROCESS`) — legge i PDF delle fonti selezionate da due tipi di source, per fornitore, come definite nel config:
-  - cartelle **Google Drive** tramite connessione Unity Catalog del cliente (read-only);
-  - **volumi UC** — usati dall'**inbox di staging** `/Volumes/<catalog>/staging/uploads/<fonte>/`, dove arrivano i PDF caricati dall'app. I file in inbox il cui `content_hash` (sha256 del PDF) è già in tabella vengono saltati: un upload duplicato non crea righe.
+- **NB01 · 01_Estrazione_Raw** (widget `CATALOG`, `FONTI` multiselect, `REPROCESS`) — legge i PDF delle fonti selezionate solo dalle cartelle **Google Drive** del cliente, tramite la connessione Unity Catalog dedicata (read-only), per fornitore come definita nel config.
   Ogni tabella raw (`workspace.raw.<raw_table>`) ha la colonna `content_hash` (aggiunta/backfill idempotenti a ogni run) e a fine run segnala i duplicati (stesso hash, file_path diverso). I documenti non riconosciuti (nessun fornitore rilevato dal testo) NON vengono caricati.
 - **NB02 · 02_Trasformazione_Cur** (widget `CATALOG`, `FONTI`, `FULL_REWRITE`) — per ogni documento nuovo o cambiato: estrazione/normalizzazione di header + voci e MERGE nelle tabelle `workspace.cur.<cur_table>_header/_dettaglio`. Prima del MERGE elimina le voci di dettaglio dei documenti in elaborazione, così una fonte con voci ridotte non lascia righe orfane. `FULL_REWRITE=yes` ricarica da zero le fonti selezionate.
 - **NB03 · 03_Views_Overview** (widget `CATALOG`) — ricrea la view dell'overview leggendo dal config **solo le fonti attive** e i **nomi reali delle tabelle cur** (nessun nome cablato); fail-closed se il config non è leggibile.
 
-**Permessi del service principal dell'app** (`app-4ldekw financial-app`): `SELECT` a livello catalog `workspace` (letture), `USE SCHEMA` su `workspace.staging` + `WRITE VOLUME` su `workspace.staging.uploads` (upload PDF), `CAN_MANAGE_RUN` sul job ETL (lancio dal frontend).
+**Permessi del service principal dell'app** (`app-4ldekw financial-app`): `SELECT` a livello catalog `workspace` (letture) e `CAN_MANAGE_RUN` sul job ETL (lancio dal frontend).
 
 ### Config del cliente
 
@@ -156,7 +153,6 @@ Tutti gli errori 500 restituiscono un dettaglio generico `errore interno (id <er
 - `GET /api/fonti` — fonti attive + metadati UI (navigazione sidebar) dal config del cliente. Se fallisce, il frontend usa la navigazione di default mostrando un banner di avviso.
 - `GET /api/bollette?tipo=luce|gas|acqua|tari|condominio|aci|stipendio|estratti_conto` — header + voci di dettaglio; `tipo` validato sul config (invalido → 400; config illeggibile → 503 fail-closed). `refresh=true` salta la cache (TTL 5 min).
 - `GET /api/overview` — righe overview entrate/uscite (livelli documento/voce; default `documento` per evitare doppio conteggio).
-- `POST /api/upload/{fonte}?filename=<nome.pdf>` — **body = PDF raw** (non multipart). Scrive nell'inbox `/Volumes/<catalog>/staging/uploads/<fonte>/<nome>` che NB01 legge al prossimo run. Validazioni: fonte attiva (400), solo `.pdf` (400), file non vuoto (400), max 20 MB (413), contenuto già in tabella per `content_hash` (409, nessun duplicato caricato). Risposta `{ok, fonte, file_name, size_bytes, inbox_path}`. Solo con `DATA_BACKEND=databricks`.
 - `POST /api/etl/runs` — body JSON `{"fonti": ["luce", "gas", ...]}`: lancia il job ETL (run-now) con i parametri `catalog` e `fonti`. Fonti non attive o lista vuota → 400. Risposta `{run_id}`.
 - `GET /api/etl/runs/{run_id}` — stato del run per la barra di avanzamento: `{run_id, state, running, progress (0-100), tasks: [{task_key, label, state}]}`; fasi 01 Estrazione, 02 Trasformazione, 03 View con stati `PENDING/RUNNING/SUCCESS/FAILED/UPSTREAM_FAILED/...`.
 - `GET /docs` — documentazione interattiva FastAPI.

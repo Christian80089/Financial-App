@@ -2464,11 +2464,12 @@ def admin_utenti(request: Request):
 @app.post("/api/admin/clienti")
 def admin_crea_cliente(request: Request, payload: dict[str, Any]):
     """Crea un cliente con abbonamento Personale attivo e, se richiesto, un
-    account iniziale. Il catalogo deve essere già predisposto: l'onboarding
-    delle fonti e delle tabelle curate rimane un passaggio separato."""
+    account iniziale. Il catalogo e la connessione Drive del cliente devono
+    essere già predisposti: l'onboarding delle fonti rimane separato."""
     admin = _require_admin(request)
     nome = str(payload.get("nome") or "").strip()
     uc_catalog = str(payload.get("uc_catalog") or "").strip().lower()
+    drive_connection = str(payload.get("drive_connection") or "").strip()
     identita = str(payload.get("identita") or "").strip().lower()
     password = payload.get("password")
     valid_al = str(payload.get("valido_al") or "").strip()
@@ -2558,10 +2559,12 @@ def admin_crea_cliente(request: Request, payload: dict[str, Any]):
                 raise HTTPException(status_code=409, detail=f"identita già esistente: {identita}")
         run_query(
             f"INSERT INTO {CONFIG_SCHEMA}.clienti "
-            f"(cliente_id, nome, uc_catalog, stato, creato_at, aggiornato_at, aggiornato_da) "
+            f"(cliente_id, nome, uc_catalog, stato, creato_at, aggiornato_at, "
+            f"aggiornato_da, drive_connection) "
             f"VALUES ('{_esc_sql(cliente_id)}', '{_esc_sql(nome)}', "
             f"'{_esc_sql(uc_catalog)}', 'attivo', current_timestamp(), "
-            f"current_timestamp(), '{_esc_sql(admin)}')"
+            f"current_timestamp(), '{_esc_sql(admin)}', "
+            f"{('NULL' if not drive_connection else chr(39) + _esc_sql(drive_connection) + chr(39))})"
         )
         run_query(
             f"INSERT INTO {CONFIG_SCHEMA}.abbonamenti "
@@ -2589,6 +2592,7 @@ def admin_crea_cliente(request: Request, payload: dict[str, Any]):
         "ok": True,
         "cliente_id": cliente_id,
         "uc_catalog": uc_catalog,
+        "drive_connection": drive_connection or None,
         "valido_al": al,
         "identita": identita or None,
         "generata": generata if identita else False,
