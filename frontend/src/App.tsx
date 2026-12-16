@@ -4612,6 +4612,14 @@ interface FontiResponse {
   cliente: string
   descrizione?: string | null
   fonti: { fonte: string; attiva: boolean; dashboard: boolean }[]
+  piano?: {
+    piano_id?: string | null
+    nome?: string | null
+    max_fonti?: number | string | null
+    max_storico_mesi?: number | string | null
+  } | null
+  fonti_attive?: number
+  fonti_eccessive?: number
 }
 
 // Voci di sidebar fuori da CONFIG (componenti dedicati, non TipoConfig):
@@ -4825,7 +4833,7 @@ function EtlPanel({
   tipo: Tipo
   onRefresh: () => void
 }) {
-  const [selezionate, setSelezionate] = useState<string[]>(fontiDisponibili.slice())
+  const [selezionate, setSelezionate] = useState<string[]>([])
   const [avvio, setAvvio] = useState<string | null>(null)
   const [run, setRun] = useState<EtlRun | null>(null)
   const [autoMsg, setAutoMsg] = useState<string | null>(null)
@@ -4950,6 +4958,123 @@ function EtlPanel({
             )}
           </div>
         )}
+      </div>
+    </div>
+  )
+}
+
+function FontiPanel({
+  onClose,
+  onFontiChanged,
+}: {
+  onClose: () => void
+  onFontiChanged: () => void
+}) {
+  const [stato, setStato] = useState<FontiResponse | null>(null)
+  const [errore, setErrore] = useState<string | null>(null)
+  const [busy, setBusy] = useState<string | null>(null)
+
+  const carica = () =>
+    fetch('/api/fonti')
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`API error ${r.status}`))))
+      .then((f: FontiResponse) => setStato(f))
+      .catch(() => setErrore('config fonti non raggiungibile'))
+
+  useEffect(() => {
+    carica()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  const toggle = async (fonte: string, attiva: boolean) => {
+    setBusy(fonte)
+    setErrore(null)
+    try {
+      const r = await fetch('/api/fonti/toggle', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fonte, attiva }),
+      })
+      if (!r.ok) {
+        const j: { detail?: string } = await r.json().catch(() => ({}))
+        setErrore(j.detail ?? `errore ${r.status}`)
+        await carica()
+        return
+      }
+      await carica()
+      onFontiChanged()
+    } catch {
+      setErrore('errore di rete')
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const attive = stato?.fonti_attive ?? 0
+  const eccessive = stato?.fonti_eccessive ?? 0
+  return (
+    <div className="etl-overlay" onClick={onClose}>
+      <div className="etl-modal" onClick={(e) => e.stopPropagation()}>
+        <div className="etl-head">
+          <h2>🔌 Gestione fonti</h2>
+          <button className="etl-close" onClick={onClose}>✕</button>
+        </div>
+        <div className="etl-section">
+          <p className="etl-hint">
+            Attiva o disattiva le fonti del tuo cliente. La disattivazione non
+            cancella i dati; le fonti disattivate possono essere riattivate entro
+            il limite del piano.
+          </p>
+          {stato?.piano && (
+            <div className="fonti-piano">
+              <b>Piano {stato.piano.nome ?? stato.piano.piano_id}</b>
+              <span>{attive} / {stato.piano.max_fonti ?? '—'} fonti attive</span>
+              <span>Storico visibile: {stato.piano.max_storico_mesi ?? '—'} mesi</span>
+            </div>
+          )}
+          {eccessive > 0 && (
+            <div className="fonti-downgrade">
+              ⚠️ Hai {eccessive} fonti in eccesso rispetto al piano: disattivale per
+              continuare a usare l'app senza limitazioni di navigazione.
+            </div>
+          )}
+          {errore && <p className="etl-msg etl-err">{errore}</p>}
+          {stato === null ? (
+            <p className="etl-msg">Caricamento…</p>
+          ) : (
+            <div className="table-wrapper">
+              <table className="rev-table">
+                <thead>
+                  <tr>
+                    <th>Fonte</th>
+                    <th>Stato</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {stato.fonti.map((f) => (
+                    <tr key={f.fonte}>
+                      <td>{FONTE_LABELS[f.fonte] ?? f.fonte}</td>
+                      <td>
+                        <span className={`admin-pill ${f.attiva ? 'ok' : 'bad'}`}>
+                          {f.attiva ? 'Attiva' : 'Disattivata'}
+                        </span>
+                      </td>
+                      <td>
+                        <button
+                          className="etl-btn"
+                          disabled={busy === f.fonte}
+                          onClick={() => void toggle(f.fonte, !f.attiva)}
+                        >
+                          {busy === f.fonte ? '…' : f.attiva ? 'Disattiva' : 'Attiva'}
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
       </div>
     </div>
   )
@@ -6589,21 +6714,22 @@ function App() {
   // la navigazione resta quella predefinita (tutte le fonti con dashboard) e
   // va segnalato all'utente.
   const [fontiFallback, setFontiFallback] = useState(false)
+  const [fontiStato, setFontiStato] = useState<FontiResponse | null>(null)
+  const [fontiOpen, setFontiOpen] = useState(false)
 
-  useEffect(() => {
+  const caricaFonti = () =>
     fetch('/api/fonti')
       .then((r) => {
         if (!r.ok) throw new Error(`API error ${r.status}`)
         return r.json()
       })
       .then((f: FontiResponse) => {
+        setFontiStato(f)
         const attive = (f.fonti ?? [])
           .filter((x) => x.dashboard)
           .map((x) => x.fonte as Tipo)
-        if (attive.length > 0) {
-          setNavFonti(attive)
-          writeNavFontiCache(attive)
-        }
+        setNavFonti(attive)
+        writeNavFontiCache(attive)
       })
       .catch((e) => {
         console.error('Error fonti:', e)
@@ -6611,6 +6737,10 @@ function App() {
         // il banner avvisa solo chi non ha mai ricevuto il config del cliente.
         if (!readNavFontiCache()) setFontiFallback(true)
       })
+
+  useEffect(() => {
+    caricaFonti()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
   const [tipo, setTipo] = useState<Tipo>('overview')
   // Remonta la dashboard attiva dopo un run ETL con nuovi dati (refresh
@@ -6882,6 +7012,14 @@ function App() {
                 <span className="nav-icon">⚙️</span>
                 <span className="nav-label">Elaborazione</span>
               </button>
+              <button
+                className={`nav-item nav-etl${fontiOpen ? ' nav-item-active' : ''}`}
+                onClick={() => setFontiOpen(true)}
+                title="Attiva e disattiva le fonti del tuo cliente; il limite attivazioni dipende dal piano"
+              >
+                <span className="nav-icon">🔌</span>
+                <span className="nav-label">Fonti</span>
+              </button>
               {isAdmin && (
                 <button
                   className={`nav-item nav-etl${adminOpen ? ' nav-item-active' : ''}`}
@@ -6949,6 +7087,16 @@ function App() {
             ⚠️ Config fonti non raggiungibile: navigazione predefinita (le fonti attive del cliente non sono state caricate).
           </div>
         )}
+        {(fontiStato?.fonti_eccessive ?? 0) > 0 && (
+          <div className="fonti-downgrade-banner">
+            <span>
+              ⚠️ Il tuo piano {fontiStato?.piano?.nome ?? fontiStato?.piano?.piano_id} consente {fontiStato?.piano?.max_fonti} fonti attive, ma ne hai {fontiStato?.fonti_attive}. Disattiva {fontiStato?.fonti_eccessive} fonti in eccesso per continuare a usare l'app.
+            </span>
+            <button className="etl-btn" onClick={() => setFontiOpen(true)}>
+              Gestisci fonti
+            </button>
+          </div>
+        )}
         {adminOpen ? (
           <AdminUtentiPanel onExit={() => setAdminOpen(false)} />
         ) : tipo === 'overview' ? (
@@ -6979,6 +7127,15 @@ function App() {
       )}
       {revOpen && (
         <RevisionPanel onClose={() => setRevOpen(false)} onChanged={setRevCount} />
+      )}
+      {fontiOpen && (
+        <FontiPanel
+          onClose={() => setFontiOpen(false)}
+          onFontiChanged={() => {
+            void caricaFonti()
+            setRefreshTick((t) => t + 1)
+          }}
+        />
       )}
       {profiloOpen && <ProfiloPanel onClose={() => setProfiloOpen(false)} />}
     </div>

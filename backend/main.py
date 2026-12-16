@@ -523,6 +523,27 @@ _TIPI: dict[str, dict[str, str]] = {
     },
 }
 
+_STORICO_DATE = {
+    "luce": "d.data_fattura",
+    "gas": "d.data_fattura",
+    "acqua": "d.data_fattura",
+    "tari": "d.data_avviso",
+    "condominio": "d.data_documento",
+    "aci": "d.data_versamento",
+    "internet": "d.data_fattura",
+    "assicurazioni": "d.data_documento",
+    "stipendio": "coalesce(d.periodo_data, make_date(d.anno, CASE d.mese_numero WHEN 13 THEN 12 WHEN 14 THEN 6 ELSE d.mese_numero END, 1))",
+    "estratti_conto": "d.data_riferimento",
+}
+
+
+def _storico_filtro(ctx: dict[str, Any], data_expr: str) -> str:
+    """Vincolo server-side della finestra storica del piano attivo."""
+    mesi = (ctx.get("piano") or {}).get("max_storico_mesi")
+    if mesi is None:
+        return ""
+    return f"AND ({data_expr} IS NULL OR {data_expr} >= add_months(current_date(), -{int(mesi)}))"
+
 
 def _header_sql(tipo: str, tipi: dict[str, dict] | None = None, ctx: dict[str, Any] | None = None) -> str:
     # ctx presente → gate di revisione: SOLO i documenti confermati (alias d;
@@ -561,6 +582,7 @@ def _header_sql(tipo: str, tipi: dict[str, dict] | None = None, ctx: dict[str, A
         f"  FROM {_PAGAMENTI_TABLE} WHERE cliente_id = '{_esc_sql(ctx['cliente_id'])}'\n"
         f") pag ON pag.pag_key = d.bk AND pag.pag_fonte = '{_esc_sql(tipo)}'\n"
         f"WHERE {_confermato_sql(ctx, 'coalesce(rv.bk, rv.file_path) = coalesce(d.bk, d.file_path)')}\n"
+        f"{_storico_filtro(ctx, _STORICO_DATE[tipo])}\n"
         f"ORDER BY {cfg.get('header_order', 'data_fattura')}"
     )
 
@@ -577,6 +599,12 @@ def _detail_sql(tipo: str, tipi: dict[str, dict] | None = None, ctx: dict[str, A
         f"WHERE {_confermato_sql(ctx, 'coalesce(rv.bk, rv.file_path) = coalesce(d.bk, d.file_path)')}\n"
         if ctx is not None else ""
     )
+    if ctx is not None:
+        header_table = (tipi or _TIPI)[tipo]["header_table"]
+        where += (
+            f"AND EXISTS (SELECT 1 FROM {header_table} h "
+            f"WHERE h.file_path = d.file_path {_storico_filtro(ctx, _STORICO_DATE[tipo].replace('d.', 'h.'))})\n"
+        )
     return (
         f"SELECT {columns.strip()}\n"
         f"FROM {cfg['detail_table']} d\n"
@@ -713,6 +741,20 @@ def _utente_bloccato(identita: str) -> bool:
         return False
 
 
+def _piano_attivo(cliente_id: str) -> dict[str, Any] | None:
+    """Limiti del piano legato all'abbonamento attivo del cliente."""
+    rows = run_query(f"""
+      SELECT a.piano_id, p.nome, p.max_utenti, p.max_fonti, p.max_documenti_mese, p.max_storico_mesi
+      FROM {CONFIG_SCHEMA}.abbonamenti a
+      LEFT JOIN {CONFIG_SCHEMA}.piani p ON p.piano_id = a.piano_id
+      WHERE a.cliente_id = '{_esc_sql(cliente_id)}'
+        AND a.stato = 'attivo'
+        AND current_date() BETWEEN a.valido_dal AND a.valido_al
+      LIMIT 1
+    """)
+    return dict(rows[0]) if rows else None
+
+
 def _ctx_tipi(uc_catalog: str, fonti_cfg: dict[str, Any]) -> dict[str, dict]:
     """Tipi del cliente: stesse colonne dello schema standard del framework,
     nomi tabelle dal suo config fonti prefissati sul suo catalog."""
@@ -802,12 +844,10 @@ def _ctx_cliente(request: Request, refresh: bool = False) -> dict[str, Any]:
       WHERE cliente_id = '{_esc_sql(cliente_id)}' AND attivo = true
       ORDER BY fonte
     """)
-    if not frows:
-        raise HTTPException(
-            status_code=503,
-            detail=f"config fonti del cliente '{cliente_id}' assente: contattare l'assistenza",
-        )
     fonti_cfg = {r["fonte"]: dict(r) for r in frows}
+    piano = _piano_attivo(cliente_id)
+    max_fonti = (piano or {}).get("max_fonti")
+    fonti_eccessive = max(0, len(fonti_cfg) - int(max_fonti)) if max_fonti is not None else 0
     ctx = {
         "cliente_id": cliente_id,
         "nome": nome,
@@ -815,6 +855,8 @@ def _ctx_cliente(request: Request, refresh: bool = False) -> dict[str, Any]:
         "piano": piano,
         "fonti": fonti_cfg,
         "tipi": _ctx_tipi(uc_catalog, fonti_cfg),
+        "max_fonti": max_fonti,
+        "fonti_eccessive": fonti_eccessive,
     }
     _cliente_cache[cliente_id] = {"ts": now, "ctx": ctx}
     return ctx
@@ -868,11 +910,10 @@ def health_check(refresh: bool = False):
 
 @app.get("/api/fonti")
 def get_fonti(request: Request, refresh: bool = False):
-    """Fonti attive del cliente dalla sua config in fonti_cliente (tabelle).
+    """Tutte le fonti del cliente, con stato reale e limiti del piano attivo.
 
-    Per ogni fonte: dashboard=true se l'app ha una pagina dedicata (i tipi
-    del cliente). Il frontend costruisce la sidebar dalle fonti attive.
-    `?refresh=true` bypassa la cache di 5 minuti del config cliente.
+    La sidebar usa solo le fonti attive; il pannello di gestione può invece
+    riattivare una fonte disattivata. `?refresh=true` bypassa la cache.
     """
     try:
         ctx = _ctx_cliente(request, refresh)
@@ -880,24 +921,98 @@ def get_fonti(request: Request, refresh: bool = False):
         raise
     except Exception as exc:
         raise _internal_error("Errore lettura config cliente (tabelle config)", exc)
+    try:
+        frows = run_query(f"""
+          SELECT fonte, attivo, raw_table, header_table, dettaglio_table
+          FROM {CONFIG_SCHEMA}.fonti_cliente
+          WHERE cliente_id = '{_esc_sql(ctx['cliente_id'])}'
+          ORDER BY fonte
+        """)
+    except Exception as exc:
+        raise _internal_error("Errore lettura fonti cliente", exc)
     fonti = [
         {
-            "fonte": fonte,
-            "attiva": True,
-            "dashboard": fonte in ctx["tipi"],
-            "raw_table": (fcfg or {}).get("raw_table"),
-            "header_table": (fcfg or {}).get("header_table"),
-            "dettaglio_table": (fcfg or {}).get("dettaglio_table"),
+            "fonte": r["fonte"],
+            "attiva": str(r["attivo"]).strip().lower() == "true",
+            "dashboard": str(r["attivo"]).strip().lower() == "true" and r["fonte"] in _TIPI,
+            "raw_table": r.get("raw_table"),
+            "header_table": r.get("header_table"),
+            "dettaglio_table": r.get("dettaglio_table"),
         }
-        for fonte, fcfg in ctx["fonti"].items()
+        for r in frows
     ]
+    n_attive = sum(1 for f in fonti if f["attiva"])
+    piano = ctx.get("piano") or {}
+    max_fonti = piano.get("max_fonti")
     return {
         "cliente": ctx["nome"] or ctx["cliente_id"],
         "cliente_id": ctx["cliente_id"],
         "descrizione": None,
         "catalog": ctx["catalog"],
+        "piano": {
+            "piano_id": piano.get("piano_id"),
+            "nome": piano.get("nome"),
+            "max_fonti": max_fonti,
+            "max_storico_mesi": piano.get("max_storico_mesi"),
+        },
+        "fonti_attive": n_attive,
+        "fonti_eccessive": max(0, n_attive - int(max_fonti)) if max_fonti is not None else 0,
         "fonti": fonti,
     }
+
+
+@app.post("/api/fonti/toggle")
+def toggle_fonte(request: Request, payload: dict[str, Any]):
+    """Attiva/disattiva una fonte del proprio cliente.
+
+    La disattivazione è sempre consentita e non cancella dati. Una nuova
+    attivazione è accettata solo se le fonti attive risultanti restano nel
+    limite del piano, così un downgrade non impedisce l'accesso all'app.
+    """
+    ctx = _ctx_cliente(request, refresh=True)
+    fonte = str(payload.get("fonte") or "").strip()
+    attiva = bool(payload.get("attiva"))
+    if not fonte or fonte not in _TIPI:
+        raise HTTPException(status_code=400, detail=f"fonte non valida: {fonte!r}")
+    cliente_id = ctx["cliente_id"]
+    try:
+        currenti = run_query(
+            f"SELECT attivo FROM {CONFIG_SCHEMA}.fonti_cliente "
+            f"WHERE cliente_id = '{_esc_sql(cliente_id)}' AND fonte = '{_esc_sql(fonte)}' LIMIT 1"
+        )
+    except Exception as exc:
+        raise _internal_error("Errore lettura stato fonte", exc)
+    if not currenti:
+        raise HTTPException(status_code=404, detail=f"fonte non trovata: {fonte}")
+    attuale = str(currenti[0]["attivo"]).strip().lower() == "true"
+    if attiva == attuale:
+        return {"fonte": fonte, "attiva": attuale, "non_cambiata": True}
+    if attiva:
+        piano = ctx.get("piano") or {}
+        max_fonti = piano.get("max_fonti")
+        n_attive = run_query(
+            f"SELECT COUNT(*) AS n FROM {CONFIG_SCHEMA}.fonti_cliente "
+            f"WHERE cliente_id = '{_esc_sql(cliente_id)}' AND attivo = true"
+        )[0]["n"]
+        if max_fonti is not None and int(n_attive) + 1 > int(max_fonti):
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    f"il piano '{piano.get('nome') or piano.get('piano_id')}' consente {max_fonti} fonti attive: "
+                    "disattivare altre fonti prima di attivarne una nuova"
+                ),
+            )
+    try:
+        run_query(
+            f"UPDATE {CONFIG_SCHEMA}.fonti_cliente SET attivo = {'true' if attiva else 'false'} "
+            f"WHERE cliente_id = '{_esc_sql(cliente_id)}' AND fonte = '{_esc_sql(fonte)}'"
+        )
+    except Exception as exc:
+        raise _internal_error("Errore aggiornamento fonte", exc)
+    _cliente_cache.pop(cliente_id, None)
+    for k in [k for k in _bollette_cache if k.startswith(f"{cliente_id}:")]:
+        _bollette_cache.pop(k, None)
+    return {"fonte": fonte, "attiva": attiva, "non_cambiata": False}
 
 
 @app.get("/api/bollette")
@@ -996,6 +1111,7 @@ def _overview_sql(ctx: dict[str, Any]) -> str:
              v.importo_con_segno, v.riferimento, v.file_path
       FROM {ctx['catalog']}.cur.vw_overview_entrate_uscite v
       WHERE {_confermato_sql(ctx, 'rv.file_path = v.file_path')}
+      {_storico_filtro(ctx, 'v.data_movimento')}
       ORDER BY v.data_movimento
     """
 
@@ -1315,6 +1431,26 @@ def start_etl_run(request: Request, payload: dict[str, Any]):
     non_attive = [f for f in fonti if f not in attive]
     if non_attive:
         raise HTTPException(status_code=400, detail=f"fonti non attive: {', '.join(non_attive)}")
+    piano = ctx.get("piano") or {}
+    max_documenti = piano.get("max_documenti_mese")
+    if max_documenti is not None:
+        raw_parts = [
+            f"SELECT content_hash, ingested_at FROM {ctx['catalog']}.raw.{cfg['raw_table']}"
+            for cfg in ctx["fonti"].values()
+            if cfg.get("raw_table")
+        ]
+        if raw_parts:
+            docs_sql = "\nUNION ALL\n".join(raw_parts)
+            n_documenti = run_query(
+                f"WITH docs AS ({docs_sql}) "
+                f"SELECT COUNT(DISTINCT content_hash) AS n FROM docs "
+                f"WHERE ingested_at >= DATE_TRUNC('month', current_date())"
+            )[0]["n"]
+            if n_documenti >= int(max_documenti):
+                raise HTTPException(
+                    status_code=429,
+                    detail=f"il piano '{piano['piano_id']}' consente {max_documenti} documenti unici al mese; il cliente ne ha già {n_documenti}",
+                )
     # Snapshot del contenuto attuale delle raw: preso PRIMA del lancio per non
     # perdere scritture del job (che impiega minuti a raggiungere il warehouse).
     snap: dict[str, tuple[int, str] | None] = {}
@@ -1478,6 +1614,7 @@ def _revisione_sql(ctx: dict[str, Any]) -> str:
         f"LEFT JOIN {_REVISIONI_TABLE} r ON r.cliente_id = '{_esc_sql(ctx['cliente_id'])}' "
         "AND coalesce(r.bk, r.file_path) = coalesce(d.bk, d.file_path)\n"
         "WHERE r.file_path IS NULL\n"
+        f"{_storico_filtro(ctx, 'd.data_documento')}\n"
         "ORDER BY d.data_documento DESC"
     )
 
@@ -1682,6 +1819,7 @@ def get_scadenze(request: Request):
         f"LEFT JOIN {_PAGAMENTI_TABLE} pag ON pag.cliente_id = '{_esc_sql(ctx['cliente_id'])}' "
         "AND pag.bk = d.bk AND pag.fonte = d.fonte\n"
         f"WHERE {_confermato_sql(ctx, 'coalesce(rv.bk, rv.file_path) = coalesce(d.bk, d.file_path)')} "
+        f"{_storico_filtro(ctx, 'd.data_documento')} "
         "AND d.scadenza IS NOT NULL "
         "AND coalesce(pag.stato, 'da_pagare') = 'da_pagare'\n"
         "ORDER BY d.scadenza"
@@ -2284,7 +2422,7 @@ def admin_utenti(request: Request):
 
 @app.post("/api/admin/clienti")
 def admin_crea_cliente(request: Request, payload: dict[str, Any]):
-    """Crea un cliente con abbonamento Base attivo e, se richiesto, un
+    """Crea un cliente con abbonamento Personale attivo e, se richiesto, un
     account iniziale. Il catalogo deve essere già predisposto: l'onboarding
     delle fonti e delle tabelle curate rimane un passaggio separato."""
     admin = _require_admin(request)
@@ -2293,6 +2431,20 @@ def admin_crea_cliente(request: Request, payload: dict[str, Any]):
     identita = str(payload.get("identita") or "").strip().lower()
     password = payload.get("password")
     valid_al = str(payload.get("valido_al") or "").strip()
+    piano_id = str(payload.get("piano_id") or "personal").strip()
+    if not piano_id:
+        raise HTTPException(status_code=400, detail="piano_id non valido")
+    try:
+        piani_ok = run_query(
+            f"SELECT piano_id FROM {CONFIG_SCHEMA}.piani "
+            f"WHERE piano_id = '{_esc_sql(piano_id)}' AND attivo = true"
+        )
+        if not piani_ok:
+            raise HTTPException(status_code=404, detail=f"piano non trovato o non attivo: {piano_id}")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise _internal_error("Errore validazione piano", exc)
     # L'ID è di sistema: se assente, deriva dal nome e si disambigua con -2, -3…
     slug = re.sub(r"-+", "-", re.sub(r"[^a-z0-9]+", "-", unicodedata.normalize(
         "NFKD", nome).encode("ascii", "ignore").decode("ascii").lower()
@@ -2374,8 +2526,8 @@ def admin_crea_cliente(request: Request, payload: dict[str, Any]):
             f"INSERT INTO {CONFIG_SCHEMA}.abbonamenti "
             f"(abbonamento_id, cliente_id, piano_id, valido_dal, valido_al, "
             f"stato, aggiornato_da, aggiornato_at, fonte_aggiornamento) "
-            f"VALUES ('abb-{_esc_sql(cliente_id)}-base', '{_esc_sql(cliente_id)}', "
-            f"'base', current_date(), DATE '{al}', 'attivo', '{_esc_sql(admin)}', "
+            f"VALUES ('abb-{_esc_sql(cliente_id)}-{_esc_sql(piano_id)}', '{_esc_sql(cliente_id)}', "
+            f"'{_esc_sql(piano_id)}', current_date(), DATE '{al}', 'attivo', '{_esc_sql(admin)}', "
             f"current_timestamp(), 'admin-app')"
         )
         if identita:
@@ -2437,6 +2589,20 @@ def admin_crea_utente(request: Request, payload: dict[str, Any]):
             raise HTTPException(
                 status_code=400, detail=f"cliente non attivo: {cliente_id}"
             )
+        piano = _piano_attivo(cliente_id)
+        if not piano:
+            raise HTTPException(400, detail=f"nessun abbonamento attivo per il cliente {cliente_id}")
+        max_utenti = piano.get("max_utenti")
+        if max_utenti is not None:
+            n_utenti = run_query(
+                f"SELECT COUNT(*) AS n FROM {CONFIG_SCHEMA}.clienti_utenti "
+                f"WHERE cliente_id = '{_esc_sql(cliente_id)}'"
+            )[0]["n"]
+            if n_utenti >= int(max_utenti):
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"il piano '{piano['piano_id']}' consente {max_utenti} utenti; il cliente ne ha già {n_utenti}",
+                )
         esistenti = [
             r["identita"].strip().lower()
             for r in run_query(f"SELECT identita FROM {CONFIG_SCHEMA}.clienti_utenti")
@@ -2633,7 +2799,7 @@ def admin_abbonamenti(request: Request, payload: dict[str, Any]):
 
     azione='rinnova' richiede valido_al (YYYY-MM-DD): estende la validità
     dell'abbonamento rappresentativo e lo riporta attivo (piano_id
-    facoltativo: se assente resta quello attuale, alla creazione 'base');
+    facoltativo: se assente resta quello attuale, alla creazione 'personal');
     se il cliente non ha abbonamenti ne crea uno da oggi. azione='sospendi'
     / 'riattiva' cambiano solo lo stato. Effetto immediato: la cache ctx
     del cliente è invalidata, gli utenti vedono il popup o rientrano al
@@ -2667,7 +2833,7 @@ def admin_abbonamenti(request: Request, payload: dict[str, Any]):
                     status_code=400, detail="valido_al deve essere YYYY-MM-DD"
                 )
             abb = _abb_rappresentativo(cliente_id)
-            piano_s = str(piano_id or "").strip() or (abb or {}).get("piano_id") or "base"
+            piano_s = str(piano_id or "").strip() or (abb or {}).get("piano_id") or "personal"
             if str(piano_id or "").strip():
                 piani_ok = run_query(
                     f"SELECT piano_id FROM {CONFIG_SCHEMA}.piani "

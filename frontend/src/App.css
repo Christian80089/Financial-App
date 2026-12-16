@@ -905,6 +905,43 @@ td .pwd-field {
   min-width: 0;
 }
 
+.fonti-downgrade-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin: 0 0 10px;
+  padding: 10px 14px;
+  background: var(--orange-soft);
+  border: 1px solid #fdba74;
+  border-radius: 10px;
+  font-size: 0.9rem;
+  color: #9a3412;
+}
+
+.fonti-piano {
+  display: flex;
+  gap: 14px;
+  flex-wrap: wrap;
+  margin: 10px 0;
+  color: var(--ink-soft);
+  font-size: 0.88rem;
+}
+
+.fonti-piano b {
+  color: var(--ink);
+}
+
+.fonti-downgrade {
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  background: var(--orange-soft);
+  border-radius: 8px;
+  color: #9a3412;
+  font-size: 0.88rem;
+}
+
 /* --- Navigazione mobile-first --- */
 .mobile-shell-bar,
 .mobile-menu-overlay {
