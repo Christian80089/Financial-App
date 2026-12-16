@@ -717,6 +717,8 @@ CONFIG_SCHEMA = os.environ.get("BOLLETTE_CONFIG_SCHEMA", "workspace.config")
 STAGING_SCHEMA = os.environ.get("BOLLETTE_STAGING_SCHEMA", "workspace.staging")
 _REVISIONI_TABLE = f"{STAGING_SCHEMA}.revisioni_documenti"
 _cliente_cache: dict[str, dict[str, Any]] = {}  # cliente_id -> {ts, ctx}
+_identity_cache: dict[str, dict[str, Any]] = {}  # utente -> {ts, row}
+_IDENTITY_CACHE_TTL = 60
 
 
 def _esc_sql(value: Any) -> str:
@@ -739,6 +741,18 @@ def _utente_bloccato(identita: str) -> bool:
     except Exception:
         logger.warning("Check blocco utente '%s' fallito", identita, exc_info=True)
         return False
+
+
+def _login_user(identita: str) -> dict[str, Any]:
+    """Hash password e stato di blocco dell'utente in UNA sola query."""
+    try:
+        rows = run_query(
+            f"SELECT password_hash, bloccato_at FROM {CONFIG_SCHEMA}.clienti_utenti "
+            f"WHERE LOWER(identita) = '{_esc_sql(identita).lower()}' LIMIT 1"
+        )
+        return dict(rows[0]) if rows else {}
+    except Exception:
+        return {}
 
 
 def _piano_attivo(cliente_id: str) -> dict[str, Any] | None:
@@ -772,25 +786,31 @@ def _ctx_tipi(uc_catalog: str, fonti_cfg: dict[str, Any]) -> dict[str, dict]:
 def _ctx_cliente(request: Request, refresh: bool = False) -> dict[str, Any]:
     """Identità OAuth → cliente + diritto di accesso + config fonti + tabelle.
 
-    Il diritto NON è "avere un account": serve cliente attivo con
-    abbonamento attivo. Bootstrap: finché esiste un solo cliente attivo,
-    un'identità non mappata è dirottata su di lui (avviso nei log) — da
-    rimuovere al secondo cliente. Config fonti cache-ata 5 minuti.
+    Il mapping identità→cliente è memoriizzato 60 secondi per evitare una
+    query a ogni richiesta della stessa pagina. Config e tabelle restano
+    cache-ate 5 minuti; refresh riallinea anche il mapping identità.
     """
     user = _request_user(request)
     now = time.time()
-    rows = run_query(f"""
-      SELECT c.cliente_id, c.nome, c.uc_catalog, c.stato,
-             a.piano_id, a.stato AS stato_abb, u.bloccato_at
-      FROM {CONFIG_SCHEMA}.clienti_utenti u
-      JOIN {CONFIG_SCHEMA}.clienti c ON c.cliente_id = u.cliente_id
-      LEFT JOIN {CONFIG_SCHEMA}.abbonamenti a
-        ON a.cliente_id = c.cliente_id AND a.stato = 'attivo'
-           AND current_date() BETWEEN a.valido_dal AND a.valido_al
-      WHERE LOWER(u.identita) = '{_esc_sql(user).lower()}'
-    """)
-    if rows:
-        c = rows[0]
+    cached_identity = _identity_cache.get(user)
+    c = cached_identity.get("row") if (
+        cached_identity and now - cached_identity["ts"] < _IDENTITY_CACHE_TTL
+    ) else None
+    if refresh or c is None:
+        rows = run_query(f"""
+          SELECT c.cliente_id, c.nome, c.uc_catalog, c.stato,
+                 a.piano_id, a.stato AS stato_abb, u.bloccato_at
+          FROM {CONFIG_SCHEMA}.clienti_utenti u
+          JOIN {CONFIG_SCHEMA}.clienti c ON c.cliente_id = u.cliente_id
+          LEFT JOIN {CONFIG_SCHEMA}.abbonamenti a
+            ON a.cliente_id = c.cliente_id AND a.stato = 'attivo'
+               AND current_date() BETWEEN a.valido_dal AND a.valido_al
+          WHERE LOWER(u.identita) = '{_esc_sql(user).lower()}'
+          LIMIT 1
+        """)
+        c = rows[0] if rows else {}
+        _identity_cache[user] = {"ts": now, "row": c}
+    if c:
         if c.get("bloccato_at"):
             raise HTTPException(
                 status_code=403,
@@ -809,9 +829,7 @@ def _ctx_cliente(request: Request, refresh: bool = False) -> dict[str, Any]:
                 status_code=403,
                 detail="nessun abbonamento attivo: rinnovarlo per accedere all'app",
             )
-        cliente_id, uc_catalog, nome, piano = (
-            c["cliente_id"], c["uc_catalog"], c["nome"], c["piano_id"]
-        )
+        cliente_id, uc_catalog, nome = c["cliente_id"], c["uc_catalog"], c["nome"]
     else:
         attivi = run_query(
             f"SELECT cliente_id, nome, uc_catalog FROM {CONFIG_SCHEMA}.clienti "
@@ -829,8 +847,8 @@ def _ctx_cliente(request: Request, refresh: bool = False) -> dict[str, Any]:
             "Bootstrap multi-cliente: identità '%s' non mappata, uso l'unico cliente attivo '%s'",
             user, attivi[0]["cliente_id"],
         )
-        cliente_id, uc_catalog, nome, piano = (
-            attivi[0]["cliente_id"], attivi[0]["uc_catalog"], attivi[0]["nome"], None
+        cliente_id, uc_catalog, nome = (
+            attivi[0]["cliente_id"], attivi[0]["uc_catalog"], attivi[0]["nome"]
         )
     if (
         not refresh
@@ -910,10 +928,11 @@ def health_check(refresh: bool = False):
 
 @app.get("/api/fonti")
 def get_fonti(request: Request, refresh: bool = False):
-    """Tutte le fonti del cliente, con stato reale e limiti del piano attivo.
+    """Fonti CONFIGURATE del cliente, con stato reale e limiti del piano.
 
-    La sidebar usa solo le fonti attive; il pannello di gestione può invece
-    riattivare una fonte disattivata. `?refresh=true` bypassa la cache.
+    Mostra solo fonti supportate con raw/header/dettaglio completi: righe
+    incomplete o di altre origini non finiscono nel pannello. La sidebar usa
+    le attive; il pannello può riattivare una disattivata. Cache 60s.
     """
     try:
         ctx = _ctx_cliente(request, refresh)
@@ -921,11 +940,22 @@ def get_fonti(request: Request, refresh: bool = False):
         raise
     except Exception as exc:
         raise _internal_error("Errore lettura config cliente (tabelle config)", exc)
+    cache_key = f"{ctx['cliente_id']}:fonti"
+    if not refresh:
+        cached = _api_cache_get(cache_key)
+        if cached is not None:
+            return cached
     try:
         frows = run_query(f"""
           SELECT fonte, attivo, raw_table, header_table, dettaglio_table
-          FROM {CONFIG_SCHEMA}.fonti_cliente
+          FROM {CONFIG_SCHEMA}.fonti_cliente f
           WHERE cliente_id = '{_esc_sql(ctx['cliente_id'])}'
+            AND coalesce(trim(raw_table), '') <> ''
+            AND coalesce(trim(header_table), '') <> ''
+            AND coalesce(trim(dettaglio_table), '') <> ''
+            AND EXISTS (SELECT 1 FROM {ctx['catalog']}.information_schema.tables t WHERE t.table_schema = 'cur' AND t.table_name = f.header_table)
+            AND EXISTS (SELECT 1 FROM {ctx['catalog']}.information_schema.tables t WHERE t.table_schema = 'cur' AND t.table_name = f.dettaglio_table)
+            AND fonte IN ('{"','".join(sorted(_TIPI))}')
           ORDER BY fonte
         """)
     except Exception as exc:
@@ -944,7 +974,7 @@ def get_fonti(request: Request, refresh: bool = False):
     n_attive = sum(1 for f in fonti if f["attiva"])
     piano = ctx.get("piano") or {}
     max_fonti = piano.get("max_fonti")
-    return {
+    payload = {
         "cliente": ctx["nome"] or ctx["cliente_id"],
         "cliente_id": ctx["cliente_id"],
         "descrizione": None,
@@ -959,6 +989,8 @@ def get_fonti(request: Request, refresh: bool = False):
         "fonti_eccessive": max(0, n_attive - int(max_fonti)) if max_fonti is not None else 0,
         "fonti": fonti,
     }
+    _api_cache_put(cache_key, payload)
+    return payload
 
 
 @app.post("/api/fonti/toggle")
@@ -1010,6 +1042,7 @@ def toggle_fonte(request: Request, payload: dict[str, Any]):
     except Exception as exc:
         raise _internal_error("Errore aggiornamento fonte", exc)
     _cliente_cache.pop(cliente_id, None)
+    _api_cache_invalidate(cliente_id, "fonti")
     for k in [k for k in _bollette_cache if k.startswith(f"{cliente_id}:")]:
         _bollette_cache.pop(k, None)
     return {"fonte": fonte, "attiva": attiva, "non_cambiata": False}
@@ -2267,11 +2300,12 @@ def api_login(request: Request, payload: dict[str, Any]):
         identity = APP_USERNAME.strip().lower()
         fingerprint = "admin"
     else:
-        stored = _utenti_auth().get(username.lower())
+        user = _login_user(username)
+        stored = user.get("password_hash")
         if stored and _verify_password(password, stored):
             identity = username.lower()
             fingerprint = _hash_fingerprint(stored)
-            if _utente_bloccato(identity):
+            if user.get("bloccato_at"):
                 logger.warning("Login rifiutato: utente '%s' sospeso", identity)
                 raise HTTPException(
                     status_code=403,
@@ -2327,6 +2361,13 @@ def _require_admin(request: Request) -> str:
     if user not in _ADMIN_IDENTITIES:
         raise HTTPException(status_code=403, detail="riservato agli amministratori")
     return user
+
+
+@app.get("/api/admin/check")
+def admin_check(request: Request):
+    """Probe leggero per il menu admin: nessuna query al warehouse."""
+    _require_admin(request)
+    return {"admin": _request_user(request)}
 
 
 def _genera_password() -> str:

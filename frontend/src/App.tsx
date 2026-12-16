@@ -4964,13 +4964,15 @@ function EtlPanel({
 }
 
 function FontiPanel({
+  initialStato,
   onClose,
   onFontiChanged,
 }: {
+  initialStato?: FontiResponse | null
   onClose: () => void
   onFontiChanged: () => void
 }) {
-  const [stato, setStato] = useState<FontiResponse | null>(null)
+  const [stato, setStato] = useState<FontiResponse | null>(initialStato ?? null)
   const [errore, setErrore] = useState<string | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
 
@@ -4981,7 +4983,7 @@ function FontiPanel({
       .catch(() => setErrore('config fonti non raggiungibile'))
 
   useEffect(() => {
-    carica()
+    if (stato === null) carica()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
@@ -6796,7 +6798,7 @@ function App() {
   // Sezione admin (Gestione utenti): visibile solo se l'identità è in
   // APP_ADMINS — il backend risponde 403 altrimenti (probe leggero).
   useEffect(() => {
-    fetch('/api/admin/utenti')
+    fetch('/api/admin/check')
       .then((r) => setIsAdmin(r.ok))
       .catch(() => setIsAdmin(false))
   }, [])
@@ -7130,6 +7132,7 @@ function App() {
       )}
       {fontiOpen && (
         <FontiPanel
+          initialStato={fontiStato}
           onClose={() => setFontiOpen(false)}
           onFontiChanged={() => {
             void caricaFonti()
