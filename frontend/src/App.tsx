@@ -301,16 +301,24 @@ function Dashboard({ tipo }: { tipo: 'luce' | 'gas' | 'acqua' | 'tari' | 'condom
   const [colCerca, setColCerca] = useState('')
   const [colMin, setColMin] = useState('')
   const [colMax, setColMax] = useState('')
-  // Stato pagamento: riga in aggiornamento (file_path) e stato del pulsante
-  // "Conferma tutti i pagamenti" della fonte.
-  const [statoBusy, setStatoBusy] = useState<string | null>(null)
+  // Stato pagamento: righe in aggiornamento (Set di file_path, così click
+  // rapidi su più documenti procedono in parallelo senza rubarsi lo spinner)
+  // e stato del pulsante "Conferma tutti i pagamenti" della fonte.
+  const [statoBusy, setStatoBusy] = useState<Set<string>>(new Set())
+  const inVoloStatoRef = useRef<Set<string>>(new Set())
   const [confermaTuttiBusy, setConfermaTuttiBusy] = useState(false)
   const [confermaTuttiMsg, setConfermaTuttiMsg] = useState<string | null>(null)
   // Anomalie verificate dall'utente ("non è un problema, non mostrarla più"):
   // Set di chiavi fonte|bk|tipo caricate da /api/anomalie; null = non ancora
   // caricate (nel dubbio si mostrano tutte), Set vuoto = nessuna esclusione.
   const [anomVerificate, setAnomVerificate] = useState<Set<string> | null>(null)
-  const [anomBusy, setAnomBusy] = useState<string | null>(null)
+  const [anomBusy, setAnomBusy] = useState<Set<string>>(new Set())
+  const inVoloAnomRef = useRef<Set<string>>(new Set())
+  // Versione delle mutazioni locali andate a buon fine (pagamenti): una fetch
+  // partita PRIMA di un click non può sovrascrivere lo stato aggiornato
+  // localmente quando la sua risposta — uno snapshot pre-click — arriva DOPO
+  // (race fetch-stale: il pulsante sembrava "tornare indietro").
+  const mutVersionRef = useRef(0)
   // Errore dell'ultima verifica anomalia, mostrato sulla card: prima un
   // fallimento del salvataggio era del tutto invisibile (sembrava che il
   // pulsante non facesse nulla) — ora si vede il motivo (status HTTP e detail).
@@ -322,6 +330,8 @@ function Dashboard({ tipo }: { tipo: 'luce' | 'gas' | 'acqua' | 'tari' | 'condom
   const [budgetInput, setBudgetInput] = useState('')
   const [budgetMsg, setBudgetMsg] = useState<string | null>(null)
   const [budgetBusy, setBudgetBusy] = useState(false)
+  // Guardia sincrona anti doppio click sul salvataggio del budget.
+  const budgetInVoloRef = useRef(false)
 
   // Chiave anomalia per il confronto con /api/anomalie: fonte + bk + tipo.
   const anomKey = (bk: string | null | undefined, tipoAnomalia: string) =>
@@ -332,7 +342,9 @@ function Dashboard({ tipo }: { tipo: 'luce' | 'gas' | 'acqua' | 'tari' | 'condom
   // cache della fonte), nessun reload della pagina.
   const impostaStato = async (b: Bolletta, stato: string) => {
     if (!b.bk) return
-    setStatoBusy(b.file_path)
+    if (inVoloStatoRef.current.has(b.file_path)) return
+    inVoloStatoRef.current.add(b.file_path)
+    setStatoBusy((s) => new Set(s).add(b.file_path))
     try {
       const r = await fetch('/api/pagamenti', {
         method: 'POST',
@@ -342,6 +354,7 @@ function Dashboard({ tipo }: { tipo: 'luce' | 'gas' | 'acqua' | 'tari' | 'condom
       if (r.ok) {
         deleteClientCache(`/api/bollette?tipo=${tipo}`)
         deleteClientCache('/api/scadenze')
+        mutVersionRef.current += 1
         const oggi = new Date().toISOString().slice(0, 10)
         setData((d) =>
           d
@@ -361,7 +374,12 @@ function Dashboard({ tipo }: { tipo: 'luce' | 'gas' | 'acqua' | 'tari' | 'condom
         )
       }
     } finally {
-      setStatoBusy(null)
+      inVoloStatoRef.current.delete(b.file_path)
+      setStatoBusy((s) => {
+        const n = new Set(s)
+        n.delete(b.file_path)
+        return n
+      })
     }
   }
 
@@ -382,6 +400,7 @@ function Dashboard({ tipo }: { tipo: 'luce' | 'gas' | 'acqua' | 'tari' | 'condom
       if (r.ok) {
         deleteClientCache(`/api/bollette?tipo=${tipo}`)
         deleteClientCache('/api/scadenze')
+        mutVersionRef.current += 1
       }
       if (!r.ok) {
         setConfermaTuttiMsg(`⚠️ salvataggio non riuscito (HTTP ${r.status}${j?.detail ? `: ${j.detail}` : ''})`)
@@ -415,7 +434,10 @@ function Dashboard({ tipo }: { tipo: 'luce' | 'gas' | 'acqua' | 'tari' | 'condom
       setAnomErrore('documento senza business key: verifica non salvabile')
       return
     }
-    setAnomBusy(`${b.file_path}|${tipoAnomalia}`)
+    const key = `${b.file_path}|${tipoAnomalia}`
+    if (inVoloAnomRef.current.has(key)) return
+    inVoloAnomRef.current.add(key)
+    setAnomBusy((s) => new Set(s).add(key))
     setAnomErrore(null)
     try {
       const r = await fetch('/api/anomalie', {
@@ -439,15 +461,26 @@ function Dashboard({ tipo }: { tipo: 'luce' | 'gas' | 'acqua' | 'tari' | 'condom
     } catch (e) {
       setAnomErrore(`errore di rete: ${e instanceof Error ? e.message : String(e)}`)
     } finally {
-      setAnomBusy(null)
+      inVoloAnomRef.current.delete(key)
+      setAnomBusy((s) => {
+        const n = new Set(s)
+        n.delete(key)
+        return n
+      })
     }
   }
 
   const load = (refresh = false) => {
+    // Versione al lancio: se una mutazione locale (pagamento) va a buon fine
+    // mentre questa fetch è in volo, la risposta — uno snapshot PRE-click —
+    // viene scartata invece di sovrascrivere lo stato aggiornato localmente.
+    const versione = mutVersionRef.current
     void loadCachedJson<ApiResponse>(
       `/api/bollette?tipo=${tipo}${refresh ? '&refresh=true' : ''}`,
       `/api/bollette?tipo=${tipo}`,
-      setData,
+      (value) => {
+        if (mutVersionRef.current === versione) setData(value)
+      },
       setLoading,
       setError,
       refresh,
@@ -821,7 +854,8 @@ function Dashboard({ tipo }: { tipo: 'luce' | 'gas' | 'acqua' | 'tari' | 'condom
 
   // Salvataggio/azzera del budget della fonte via /api/budget (fonte=tipo).
   const salvaBudgetFonte = async (valRaw?: string) => {
-    if (!budgetFonte) return
+    if (!budgetFonte || budgetInVoloRef.current) return
+    budgetInVoloRef.current = true
     const { anno, mese } = budgetFonte
     const val = (valRaw ?? budgetInput).trim()
     setBudgetBusy(true)
@@ -855,6 +889,7 @@ function Dashboard({ tipo }: { tipo: 'luce' | 'gas' | 'acqua' | 'tari' | 'condom
     } catch {
       setBudgetMsg('❌ errore di rete')
     } finally {
+      budgetInVoloRef.current = false
       setBudgetBusy(false)
     }
   }
@@ -1320,11 +1355,11 @@ function Dashboard({ tipo }: { tipo: 'luce' | 'gas' | 'acqua' | 'tari' | 'condom
                       {a.b.bk && (
                         <button
                           className="etl-btn rev-btn anomalia-btn"
-                          disabled={anomBusy === `${a.b.file_path}|${a.tipo}`}
+                          disabled={anomBusy.has(`${a.b.file_path}|${a.tipo}`)}
                           onClick={() => void toggleAnomalia(a.b, a.tipo, true)}
                           title="Nasconde questa anomalia (ho verificato: non è un problema). Ripristinabile dall'elenco sotto."
                         >
-                          {anomBusy === `${a.b.file_path}|${a.tipo}` ? '⏳' : '✓ Verificata'}
+                          {anomBusy.has(`${a.b.file_path}|${a.tipo}`) ? '⏳' : '✓ Verificata'}
                         </button>
                       )}
                     </div>
@@ -1344,11 +1379,11 @@ function Dashboard({ tipo }: { tipo: 'luce' | 'gas' | 'acqua' | 'tari' | 'condom
                             {a.b.bk && (
                               <button
                                 className="etl-btn rev-btn rev-btn-reject anomalia-btn"
-                                disabled={anomBusy === `${a.b.file_path}|${a.tipo}`}
+                                disabled={anomBusy.has(`${a.b.file_path}|${a.tipo}`)}
                                 onClick={() => void toggleAnomalia(a.b, a.tipo, false)}
                                 title="Rimette l'anomalia tra quelle aperte"
                               >
-                                {anomBusy === `${a.b.file_path}|${a.tipo}` ? '⏳' : '↺ Ripristina'}
+                                {anomBusy.has(`${a.b.file_path}|${a.tipo}`) ? '⏳' : '↺ Ripristina'}
                               </button>
                             )}
                           </div>
@@ -1826,18 +1861,18 @@ function Dashboard({ tipo }: { tipo: 'luce' | 'gas' | 'acqua' | 'tari' | 'condom
                                         {b.stato_pagamento !== undefined && b.stato_pagamento !== 'da_pagare' ? (
                                           <button
                                             className="etl-btn rev-btn rev-btn-reject"
-                                            disabled={statoBusy === b.file_path}
+                                            disabled={statoBusy.has(b.file_path)}
                                             onClick={() => void impostaStato(b, 'da_pagare')}
                                           >
-                                            {statoBusy === b.file_path ? '⏳' : '↺ Da pagare'}
+                                            {statoBusy.has(b.file_path) ? '⏳' : '↺ Da pagare'}
                                           </button>
                                         ) : (
                                           <button
                                             className="etl-btn rev-btn"
-                                            disabled={statoBusy === b.file_path}
+                                            disabled={statoBusy.has(b.file_path)}
                                             onClick={() => void impostaStato(b, 'pagato_dichiarato')}
                                           >
-                                            {statoBusy === b.file_path ? '⏳' : '✓ Segna pagata'}
+                                            {statoBusy.has(b.file_path) ? '⏳' : '✓ Segna pagata'}
                                           </button>
                                         )}
                                       </>
@@ -3107,7 +3142,11 @@ function ScadenzePanel({
   onNavigate: (t: Tipo) => void
   onSegnaPagata: (p: ScadenzaRow) => Promise<boolean>
 }) {
-  const [busy, setBusy] = useState<string | null>(null)
+  // Busy per SINGOLA riga (Set): click rapidi su più scadenze procedono in
+  // parallelo senza rubarsi lo spinner; guardia sincrona anti doppio click
+  // (lo stato React arriva troppo tardi rispetto a click velocissimi).
+  const [busy, setBusy] = useState<Set<string>>(new Set())
+  const inVoloRef = useRef<Set<string>>(new Set())
   const [msg, setMsg] = useState<string | null>(null)
 
   const giorni = (iso: string | null): number | null =>
@@ -3117,13 +3156,20 @@ function ScadenzePanel({
   // è in volo; in caso di errore mostra un messaggio dentro il popup.
   const segnaPagata = async (p: ScadenzaRow) => {
     const key = `${p.fonte}|${p.bk}`
+    if (inVoloRef.current.has(key)) return
+    inVoloRef.current.add(key)
     setMsg(null)
-    setBusy(key)
+    setBusy((s) => new Set(s).add(key))
     try {
       const ok = await onSegnaPagata(p)
       if (!ok) setMsg('⚠️ salvataggio non riuscito: riprova')
     } finally {
-      setBusy(null)
+      inVoloRef.current.delete(key)
+      setBusy((s) => {
+        const n = new Set(s)
+        n.delete(key)
+        return n
+      })
     }
   }
 
@@ -3166,14 +3212,14 @@ function ScadenzePanel({
                 <td>
                   <button
                     className="etl-btn rev-btn"
-                    disabled={busy === key}
+                    disabled={busy.has(key)}
                     title="Segna come pagata (dichiarata, con la data di oggi)"
                     onClick={(e) => {
                       e.stopPropagation()
                       void segnaPagata(p)
                     }}
                   >
-                    {busy === key ? '⏳' : '✓ Pagata'}
+                    {busy.has(key) ? '⏳' : '✓ Pagata'}
                   </button>
                 </td>
               ) : (
@@ -4837,6 +4883,21 @@ function EtlPanel({
   const [avvio, setAvvio] = useState<string | null>(null)
   const [run, setRun] = useState<EtlRun | null>(null)
   const [autoMsg, setAutoMsg] = useState<string | null>(null)
+  // Guardia sincrona anti doppio click: "Avvia elaborazione" lancia un job
+  // Databricks (NON idempotente) e lo stato React arriva troppo tardi rispetto
+  // a click velocissimi — senza guardia partivano DUE run in parallelo.
+  const avvioInVoloRef = useRef(false)
+  const [avviando, setAvviando] = useState(false)
+  // Polling di avanzamento: tenuto in ref per fermarlo se il pannello viene
+  // chiuso mentre il run è ancora in corso (niente timer orfani in background).
+  const pollTimerRef = useRef<number | null>(null)
+
+  useEffect(
+    () => () => {
+      if (pollTimerRef.current !== null) window.clearInterval(pollTimerRef.current)
+    },
+    [],
+  )
 
   const faseLabel = (st: string): string => {
     if (st === 'PENDING' || st === 'BLOCKED' || st === 'QUEUED') return '⏳ in attesa'
@@ -4848,7 +4909,9 @@ function EtlPanel({
   }
 
   const avvia = async () => {
-    if (!selezionate.length) return
+    if (!selezionate.length || avvioInVoloRef.current) return
+    avvioInVoloRef.current = true
+    setAvviando(true)
     setAvvio(null)
     setAutoMsg(null)
     let runId = 0
@@ -4868,6 +4931,9 @@ function EtlPanel({
     } catch {
       setAvvio('errore di rete')
       return
+    } finally {
+      avvioInVoloRef.current = false
+      setAvviando(false)
     }
     const timer = window.setInterval(async () => {
       try {
@@ -4876,6 +4942,7 @@ function EtlPanel({
         if (sr.ok) setRun(sj)
         if (!sj.running) {
           window.clearInterval(timer)
+          pollTimerRef.current = null
           // Refresh automatico SOLO se il run ha caricato nuovi dati (new_data =
           // confronto pre/post-run sulle raw, backend). La cache backend è già
           // invalidata per le fonti toccate: remontare la pagina basta, senza
@@ -4897,6 +4964,7 @@ function EtlPanel({
         /* nuovo tentativo al prossimo tick */
       }
     }, 4000)
+    pollTimerRef.current = timer
   }
 
   const completato = run && !run.running
@@ -4930,8 +4998,8 @@ function EtlPanel({
           </div>
           {avvio && <p className="etl-msg etl-err">{avvio}</p>}
           {!run && (
-            <button className="etl-btn" onClick={avvia} disabled={!selezionate.length}>
-              ▶ Avvia elaborazione
+            <button className="etl-btn" onClick={avvia} disabled={!selezionate.length || avviando}>
+              {avviando ? '⏳ Avvio…' : '▶ Avvia elaborazione'}
             </button>
           )}
         </div>
@@ -4974,7 +5042,16 @@ function FontiPanel({
 }) {
   const [stato, setStato] = useState<FontiResponse | null>(initialStato ?? null)
   const [errore, setErrore] = useState<string | null>(null)
-  const [busy, setBusy] = useState<string | null>(null)
+  // Busy per SINGOLA fonte (Set): click ravvicinati su più fonti procedono in
+  // parallelo e ogni riga mostra solo il proprio stato di attesa (prima un
+  // solo booleano per tutta la tabella con ricarica completa a ogni click).
+  const [busy, setBusy] = useState<Set<string>>(new Set())
+  // Guardia sincrona anti doppio click: lo stato React arriva troppo tardi
+  // rispetto a click velocissimi sulla stessa riga.
+  const inVoloRef = useRef<Set<string>>(new Set())
+  // Notifica al padre (sidebar + refresh dashboard) RAGGRUPPATA: più click
+  // ravvicinati = UN solo refresh pesante invece di uno per click.
+  const notificaTimer = useRef<number | null>(null)
 
   const carica = () =>
     fetch('/api/fonti')
@@ -4987,9 +5064,37 @@ function FontiPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
+  const notificaCambiata = () => {
+    if (notificaTimer.current !== null) window.clearTimeout(notificaTimer.current)
+    notificaTimer.current = window.setTimeout(() => {
+      notificaTimer.current = null
+      onFontiChanged()
+    }, 600)
+  }
+
+  // Toggle OTTIMISTICO: la riga cambia stato SUBITO al click, senza attendere
+  // il round trip POST + GET /api/fonti di prima (fonti_attive/eccessive
+  // ricalcolati in locale). Il POST viaggia in parallelo; solo un suo
+  // fallimento risincronizza dal backend (carica) e mostra il motivo.
   const toggle = async (fonte: string, attiva: boolean) => {
-    setBusy(fonte)
+    if (inVoloRef.current.has(fonte)) return
+    inVoloRef.current.add(fonte)
+    setBusy((s) => new Set(s).add(fonte))
     setErrore(null)
+    setStato((s) => {
+      if (!s) return s
+      const fonti = s.fonti.map((f) =>
+        f.fonte === fonte ? { ...f, attiva, dashboard: attiva } : f,
+      )
+      const attive = Math.max(0, (s.fonti_attive ?? 0) + (attiva ? 1 : -1))
+      const max = s.piano?.max_fonti
+      return {
+        ...s,
+        fonti,
+        fonti_attive: attive,
+        fonti_eccessive: max != null ? Math.max(0, attive - Number(max)) : 0,
+      }
+    })
     try {
       const r = await fetch('/api/fonti/toggle', {
         method: 'POST',
@@ -5002,12 +5107,17 @@ function FontiPanel({
         await carica()
         return
       }
-      await carica()
-      onFontiChanged()
+      notificaCambiata()
     } catch {
       setErrore('errore di rete')
+      await carica()
     } finally {
-      setBusy(null)
+      inVoloRef.current.delete(fonte)
+      setBusy((s) => {
+        const n = new Set(s)
+        n.delete(fonte)
+        return n
+      })
     }
   }
 
@@ -5064,10 +5174,10 @@ function FontiPanel({
                       <td>
                         <button
                           className="etl-btn"
-                          disabled={busy === f.fonte}
+                          disabled={busy.has(f.fonte)}
                           onClick={() => void toggle(f.fonte, !f.attiva)}
                         >
-                          {busy === f.fonte ? '…' : f.attiva ? 'Disattiva' : 'Attiva'}
+                          {busy.has(f.fonte) ? '…' : f.attiva ? 'Disattiva' : 'Attiva'}
                         </button>
                       </td>
                     </tr>
@@ -5091,7 +5201,18 @@ function RevisionPanel({
 }) {
   const [righe, setRighe] = useState<RevisioneDoc[] | null>(null)
   const [errore, setErrore] = useState<string | null>(null)
-  const [busy, setBusy] = useState(false)
+  // Busy per SINGOLO documento (Set): prima un solo booleano disabilitava TUTTI
+  // i bottoni per l'intero round trip, e i click rapidi sulle altre righe
+  // venivano ingoiati. Ora ogni riga aspetta solo se stessa.
+  const [busy, setBusy] = useState<Set<string>>(new Set())
+  // "Conferma tutti": operazione di massa, blocca la tabella mentre vola.
+  const [busyTutti, setBusyTutti] = useState(false)
+  // Guardia sincrona anti doppio click (lo stato React arriva troppo tardi
+  // rispetto a click velocissimi sulla stessa riga).
+  const inVoloRef = useRef<Set<string>>(new Set())
+  // Specchio sempre aggiornato delle righe: i conteggi del badge non passano
+  // più per closures stalle di conferme ravvicinate.
+  const righeRef = useRef<RevisioneDoc[] | null>(null)
 
   useEffect(() => {
     setErrore(null)
@@ -5105,10 +5226,29 @@ function RevisionPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  const conferma = async (doc: RevisioneDoc) => {
-    setBusy(true)
+  useEffect(() => {
+    righeRef.current = righe
+  }, [righe])
+
+  // Conferma/rigetta con RIMOZIONE OTTIMISTICA immediata: la riga sparisce al
+  // click, il POST viaggia in parallelo e il badge è ricalcolato dallo
+  // specchio ref — più decisioni rapide non si aspettano tra loro e il
+  // conteggio resta corretto. Se il POST fallisce la riga torna in lista
+  // con il motivo in chiaro (niente righe perse in silenzio).
+  const decidi = async (doc: RevisioneDoc, url: string) => {
+    const key = doc.file_path
+    if (inVoloRef.current.has(key)) return
+    inVoloRef.current.add(key)
+    setBusy((s) => new Set(s).add(key))
+    setErrore(null)
+    const applica = (lista: RevisioneDoc[]) => {
+      righeRef.current = lista
+      setRighe(lista)
+      onChanged(lista.length)
+    }
+    applica((righeRef.current ?? []).filter((d) => d.file_path !== doc.file_path))
     try {
-      const r = await fetch('/api/revisione/conferma', {
+      const r = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ conferme: [{ bk: doc.bk, fonte: doc.fonte, file_path: doc.file_path }] }),
@@ -5116,41 +5256,30 @@ function RevisionPanel({
       if (!r.ok) {
         const j: { detail?: string } = await r.json().catch(() => ({}))
         setErrore(j.detail ?? `errore ${r.status}`)
+        // decisione NON salvata: rimetti la riga in coda
+        if (!(righeRef.current ?? []).some((d) => d.file_path === doc.file_path))
+          applica([doc, ...(righeRef.current ?? [])])
         return
       }
-      setRighe((rs) => (rs ?? []).filter((d) => d.bk !== doc.bk))
-      onChanged(Math.max(0, (righe?.length ?? 1) - 1))
     } catch {
       setErrore('errore di rete')
+      if (!(righeRef.current ?? []).some((d) => d.file_path === doc.file_path))
+        applica([doc, ...(righeRef.current ?? [])])
     } finally {
-      setBusy(false)
+      inVoloRef.current.delete(key)
+      setBusy((s) => {
+        const n = new Set(s)
+        n.delete(key)
+        return n
+      })
     }
   }
 
-  const rigetta = async (doc: RevisioneDoc) => {
-    setBusy(true)
-    try {
-      const r = await fetch('/api/revisione/rigetta', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ conferme: [{ bk: doc.bk, fonte: doc.fonte, file_path: doc.file_path }] }),
-      })
-      if (!r.ok) {
-        const j: { detail?: string } = await r.json().catch(() => ({}))
-        setErrore(j.detail ?? `errore ${r.status}`)
-        return
-      }
-      setRighe((rs) => (rs ?? []).filter((d) => d.bk !== doc.bk))
-      onChanged(Math.max(0, (righe?.length ?? 1) - 1))
-    } catch {
-      setErrore('errore di rete')
-    } finally {
-      setBusy(false)
-    }
-  }
+  const conferma = (doc: RevisioneDoc) => decidi(doc, '/api/revisione/conferma')
+  const rigetta = (doc: RevisioneDoc) => decidi(doc, '/api/revisione/rigetta')
 
   const confermaTutti = async () => {
-    setBusy(true)
+    setBusyTutti(true)
     try {
       const r = await fetch('/api/revisione/conferma', {
         method: 'POST',
@@ -5163,11 +5292,12 @@ function RevisionPanel({
         return
       }
       setRighe([])
+      righeRef.current = []
       onChanged(0)
     } catch {
       setErrore('errore di rete')
     } finally {
-      setBusy(false)
+      setBusyTutti(false)
     }
   }
 
@@ -5213,11 +5343,19 @@ function RevisionPanel({
                       <td>{d.data_documento ? d.data_documento.slice(0, 10) : '—'}</td>
                       <td>{d.importo_eur != null ? eur(num(d.importo_eur)) : '—'}</td>
                       <td>
-                        <button className="etl-btn rev-btn" disabled={busy} onClick={() => conferma(d)}>
-                          ✓ Conferma
+                        <button
+                          className="etl-btn rev-btn"
+                          disabled={busyTutti || busy.has(d.file_path)}
+                          onClick={() => conferma(d)}
+                        >
+                          {busy.has(d.file_path) ? '⏳' : '✓ Conferma'}
                         </button>{' '}
-                        <button className="etl-btn rev-btn rev-btn-reject" disabled={busy} onClick={() => rigetta(d)}>
-                          ✕ Rigetta
+                        <button
+                          className="etl-btn rev-btn rev-btn-reject"
+                          disabled={busyTutti || busy.has(d.file_path)}
+                          onClick={() => rigetta(d)}
+                        >
+                          {busy.has(d.file_path) ? '⏳' : '✕ Rigetta'}
                         </button>
                       </td>
                     </tr>
@@ -5225,8 +5363,8 @@ function RevisionPanel({
                 </tbody>
               </table>
               </div>
-              <button className="etl-btn" disabled={busy} onClick={confermaTutti}>
-                ✓ Conferma tutti ({righe.length})
+              <button className="etl-btn" disabled={busyTutti} onClick={confermaTutti}>
+                {busyTutti ? '⏳ Confermo…' : `✓ Conferma tutti (${righe.length})`}
               </button>
             </>
           )}
@@ -5297,6 +5435,10 @@ function ProfiloPanel({ onClose }: { onClose: () => void }) {
   const [nuova, setNuova] = useState('')
   const [conferma, setConferma] = useState('')
   const [busy, setBusy] = useState(false)
+  // Guardia sincrona: un doppio click su "Salva password" partiva DUE POST;
+  // il secondo falliva la verifica (la password era già cambiata) e copriva
+  // il messaggio di successo con un errore fuorviante.
+  const inVoloRef = useRef(false)
   const [contatti, setContatti] = useState<Record<string, string>>({})
   const [pwdShow, setPwdShow] = useState<Record<string, boolean>>({})
 
@@ -5321,6 +5463,8 @@ function ProfiloPanel({ onClose }: { onClose: () => void }) {
   }, [info])
 
   const cambiaPassword = async () => {
+    if (inVoloRef.current) return
+    inVoloRef.current = true
     setBusy(true)
     setErrore(null)
     setMsg(null)
@@ -5343,11 +5487,14 @@ function ProfiloPanel({ onClose }: { onClose: () => void }) {
     } catch {
       setErrore('errore di rete')
     } finally {
+      inVoloRef.current = false
       setBusy(false)
     }
   }
 
   const salvaContatti = async () => {
+    if (inVoloRef.current) return
+    inVoloRef.current = true
     setBusy(true)
     setErrore(null)
     setMsg(null)
@@ -5367,6 +5514,7 @@ function ProfiloPanel({ onClose }: { onClose: () => void }) {
     } catch {
       setErrore('errore di rete')
     } finally {
+      inVoloRef.current = false
       setBusy(false)
     }
   }
@@ -5712,6 +5860,22 @@ function AdminUtentiPanel({ onExit }: { onExit: () => void }) {
   const [righe, setRighe] = useState<UtenteAdmin[] | null>(null)
   const [errore, setErrore] = useState<string | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
+  // Guardia sincrona per-key anti doppio click: le operazioni admin NON sono
+  // tutte idempotenti — es. "Genera password" crea DUE password diverse e il
+  // DB tiene l'ultima mentre la UI mostra la prima (password mostrata ≠
+  // password salvata). Lo stato React arriva troppo tardi rispetto a click
+  // velocissimi sulla stessa riga, quindi la guardia vive in un ref.
+  const inVoloRef = useRef<Set<string>>(new Set())
+
+  const prendi = (k: string): boolean => {
+    if (inVoloRef.current.has(k)) return false
+    inVoloRef.current.add(k)
+    return true
+  }
+
+  const rilascia = (k: string): void => {
+    inVoloRef.current.delete(k)
+  }
   const [msg, setMsg] = useState<string | null>(null)
   const [generata, setGenerata] = useState<{ identita: string; password: string } | null>(null)
   const [clienti, setClienti] = useState<ClienteAdmin[]>([])
@@ -5822,6 +5986,7 @@ function AdminUtentiPanel({ onExit }: { onExit: () => void }) {
   }, [])
 
   const salva = async (identita: string, password: string | null) => {
+    if (!prendi(identita)) return
     setBusy(identita)
     setErrore(null)
     setMsg(null)
@@ -5846,6 +6011,7 @@ function AdminUtentiPanel({ onExit }: { onExit: () => void }) {
     } catch {
       setErrore('errore di rete')
     } finally {
+      rilascia(identita)
       setBusy(null)
     }
   }
@@ -5860,6 +6026,7 @@ function AdminUtentiPanel({ onExit }: { onExit: () => void }) {
   }
 
   const impersona = async (identita: string) => {
+    if (!prendi(identita)) return
     setBusy(identita)
     setErrore(null)
     setMsg(null)
@@ -5880,11 +6047,13 @@ function AdminUtentiPanel({ onExit }: { onExit: () => void }) {
     } catch {
       setErrore('errore di rete')
     } finally {
+      rilascia(identita)
       setBusy(null)
     }
   }
 
   const creaUtente = async () => {
+    if (!prendi('nuovo')) return
     setBusy('nuovo')
     setErrore(null)
     setMsg(null)
@@ -5916,11 +6085,13 @@ function AdminUtentiPanel({ onExit }: { onExit: () => void }) {
     } catch {
       setErrore('errore di rete')
     } finally {
+      rilascia('nuovo')
       setBusy(null)
     }
   }
 
   const creaCliente = async () => {
+    if (!prendi('nuovo-cliente')) return
     setBusy('nuovo-cliente')
     setErrore(null)
     setMsg(null)
@@ -5965,11 +6136,13 @@ function AdminUtentiPanel({ onExit }: { onExit: () => void }) {
     } catch {
       setErrore('errore di rete')
     } finally {
+      rilascia('nuovo-cliente')
       setBusy(null)
     }
   }
 
   const elimina = async (identita: string) => {
+    if (!prendi(identita)) return
     setBusy(identita)
     setErrore(null)
     setMsg(null)
@@ -5990,6 +6163,7 @@ function AdminUtentiPanel({ onExit }: { onExit: () => void }) {
     } catch {
       setErrore('errore di rete')
     } finally {
+      rilascia(identita)
       setBusy(null)
     }
   }
@@ -6032,6 +6206,7 @@ function AdminUtentiPanel({ onExit }: { onExit: () => void }) {
     piano_id?: string,
   ) => {
     const k = `${cliente_id}:${azione}`
+    if (!prendi(k)) return
     setBusy(k)
     setErrore(null)
     setMsg(null)
@@ -6079,6 +6254,7 @@ function AdminUtentiPanel({ onExit }: { onExit: () => void }) {
     } catch {
       setErrore('errore di rete')
     } finally {
+      rilascia(k)
       setBusy(null)
     }
   }

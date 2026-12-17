@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import secrets
+import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -993,6 +994,24 @@ def get_fonti(request: Request, refresh: bool = False):
     return payload
 
 
+# Serializzazione per cliente delle mutazioni su fonti_cliente: FastAPI gira
+# gli handler sync su un thread pool, quindi due POST /api/fonti/toggle
+# concorrenti dello stesso cliente potevano superare ENTRAMBE il controllo
+# max_fonti (check-then-update non atomico) e attivare più fonti del piano.
+_FONTI_LOCKS: dict[str, threading.Lock] = {}
+_FONTI_LOCKS_GUARD = threading.Lock()
+
+
+def _lock_fonti(cliente_id: str) -> threading.Lock:
+    """Lock per cliente (creato una sola volta, mai rimosso: pochi clienti)."""
+    with _FONTI_LOCKS_GUARD:
+        lock = _FONTI_LOCKS.get(cliente_id)
+        if lock is None:
+            lock = threading.Lock()
+            _FONTI_LOCKS[cliente_id] = lock
+        return lock
+
+
 @app.post("/api/fonti/toggle")
 def toggle_fonte(request: Request, payload: dict[str, Any]):
     """Attiva/disattiva una fonte del proprio cliente.
@@ -1007,44 +1026,48 @@ def toggle_fonte(request: Request, payload: dict[str, Any]):
     if not fonte or fonte not in _TIPI:
         raise HTTPException(status_code=400, detail=f"fonte non valida: {fonte!r}")
     cliente_id = ctx["cliente_id"]
-    try:
-        currenti = run_query(
-            f"SELECT attivo FROM {CONFIG_SCHEMA}.fonti_cliente "
-            f"WHERE cliente_id = '{_esc_sql(cliente_id)}' AND fonte = '{_esc_sql(fonte)}' LIMIT 1"
-        )
-    except Exception as exc:
-        raise _internal_error("Errore lettura stato fonte", exc)
-    if not currenti:
-        raise HTTPException(status_code=404, detail=f"fonte non trovata: {fonte}")
-    attuale = str(currenti[0]["attivo"]).strip().lower() == "true"
-    if attiva == attuale:
-        return {"fonte": fonte, "attiva": attuale, "non_cambiata": True}
-    if attiva:
-        piano = ctx.get("piano") or {}
-        max_fonti = piano.get("max_fonti")
-        n_attive = run_query(
-            f"SELECT COUNT(*) AS n FROM {CONFIG_SCHEMA}.fonti_cliente "
-            f"WHERE cliente_id = '{_esc_sql(cliente_id)}' AND attivo = true"
-        )[0]["n"]
-        if max_fonti is not None and int(n_attive) + 1 > int(max_fonti):
-            raise HTTPException(
-                status_code=403,
-                detail=(
-                    f"il piano '{piano.get('nome') or piano.get('piano_id')}' consente {max_fonti} fonti attive: "
-                    "disattivare altre fonti prima di attivarne una nuova"
-                ),
+    # Sezione critica sotto lock per-cliente: il conteggio delle fonti attive
+    # (check) e l'UPDATE dello stato avvengono in modo indivisibile rispetto
+    # ad altri toggle dello stesso cliente.
+    with _lock_fonti(cliente_id):
+        try:
+            currenti = run_query(
+                f"SELECT attivo FROM {CONFIG_SCHEMA}.fonti_cliente "
+                f"WHERE cliente_id = '{_esc_sql(cliente_id)}' AND fonte = '{_esc_sql(fonte)}' LIMIT 1"
             )
-    try:
-        run_query(
-            f"UPDATE {CONFIG_SCHEMA}.fonti_cliente SET attivo = {'true' if attiva else 'false'} "
-            f"WHERE cliente_id = '{_esc_sql(cliente_id)}' AND fonte = '{_esc_sql(fonte)}'"
-        )
-    except Exception as exc:
-        raise _internal_error("Errore aggiornamento fonte", exc)
-    _cliente_cache.pop(cliente_id, None)
-    _api_cache_invalidate(cliente_id, "fonti")
-    for k in [k for k in _bollette_cache if k.startswith(f"{cliente_id}:")]:
-        _bollette_cache.pop(k, None)
+        except Exception as exc:
+            raise _internal_error("Errore lettura stato fonte", exc)
+        if not currenti:
+            raise HTTPException(status_code=404, detail=f"fonte non trovata: {fonte}")
+        attuale = str(currenti[0]["attivo"]).strip().lower() == "true"
+        if attiva == attuale:
+            return {"fonte": fonte, "attiva": attuale, "non_cambiata": True}
+        if attiva:
+            piano = ctx.get("piano") or {}
+            max_fonti = piano.get("max_fonti")
+            n_attive = run_query(
+                f"SELECT COUNT(*) AS n FROM {CONFIG_SCHEMA}.fonti_cliente "
+                f"WHERE cliente_id = '{_esc_sql(cliente_id)}' AND attivo = true"
+            )[0]["n"]
+            if max_fonti is not None and int(n_attive) + 1 > int(max_fonti):
+                raise HTTPException(
+                    status_code=403,
+                    detail=(
+                        f"il piano '{piano.get('nome') or piano.get('piano_id')}' consente {max_fonti} fonti attive: "
+                        "disattivare altre fonti prima di attivarne una nuova"
+                    ),
+                )
+        try:
+            run_query(
+                f"UPDATE {CONFIG_SCHEMA}.fonti_cliente SET attivo = {'true' if attiva else 'false'} "
+                f"WHERE cliente_id = '{_esc_sql(cliente_id)}' AND fonte = '{_esc_sql(fonte)}'"
+            )
+        except Exception as exc:
+            raise _internal_error("Errore aggiornamento fonte", exc)
+        _cliente_cache.pop(cliente_id, None)
+        _api_cache_invalidate(cliente_id, "fonti")
+        for k in [k for k in _bollette_cache if k.startswith(f"{cliente_id}:")]:
+            _bollette_cache.pop(k, None)
     return {"fonte": fonte, "attiva": attiva, "non_cambiata": False}
 
 
@@ -2275,6 +2298,61 @@ def _is_secure_request(request: Request) -> bool:
     return request.url.scheme == "https" or proto == "https"
 
 
+# --- Profilo DEMO (cliente mock): reset a ogni sessione ---
+# Il cliente demo/mock serve a mostrare l'app (demo a prospect): le decisioni
+# prese sui documenti — conferme/rigetti in coda di revisione, stati di
+# pagamento, anomalie verificate — NON devono persistere tra una sessione e
+# l'altra. A ogni login (e a ogni "Esci") vengono azzerate, così il profilo
+# riparte sempre dall'esperienza "prima volta": i documenti tornano nella
+# coda 🧾 Da revisionare, i pagamenti da segnare, le anomalie da verificare.
+# Il budget NON è toccato: è setup di lungo periodo del cliente, non una
+# decisione sul singolo documento. Nessun cliente reale è mai coinvolto: il
+# reset è limitato ai cliente_id configurati (default: "demo").
+_MOCK_CLIENTE_IDS = {
+    x.strip()
+    for x in os.environ.get("APP_MOCK_CLIENTI", "demo").split(",")
+    if x.strip()
+}
+
+
+def _reset_profilo_mock(identita: str, motivo: str) -> None:
+    """Azzera le decisioni del cliente demo collegato all'identità data.
+
+    No-op silenzioso per identità sconosciute o clienti non mock; un errore
+    del database non blocca mai login/logout (si logga e si riprova al
+    prossimo giro). Invalida anche ogni cache del cliente (breve e dati),
+    così il frontend vede subito lo stato resettato.
+    """
+    try:
+        righe = run_query(
+            f"SELECT cliente_id FROM {CONFIG_SCHEMA}.clienti_utenti "
+            f"WHERE LOWER(identita) = '{_esc_sql(identita).lower()}' LIMIT 1"
+        )
+    except Exception:
+        logger.warning(
+            "Reset profilo mock: cliente di '%s' non risolto", identita, exc_info=True
+        )
+        return
+    cliente_id = (righe[0] or {}).get("cliente_id") if righe else None
+    if not cliente_id or cliente_id not in _MOCK_CLIENTE_IDS:
+        return
+    for tabella in (_REVISIONI_TABLE, _PAGAMENTI_TABLE, _ANOMALIE_TABLE):
+        try:
+            run_query(f"DELETE FROM {tabella} WHERE cliente_id = '{_esc_sql(cliente_id)}'")
+        except Exception:
+            logger.warning("Reset profilo mock: %s fallito", tabella, exc_info=True)
+    # Cache API (60s: revisione/scadenze/anomalie/...) e cache dati (5 min:
+    # bollette/overview) vivono entrambe in _bollette_cache, prefissate per
+    # cliente; la ctx del cliente (config/fonti/piano) è in _cliente_cache.
+    for k in [k for k in _bollette_cache if k.startswith(f"{cliente_id}:")]:
+        _bollette_cache.pop(k, None)
+    _cliente_cache.pop(cliente_id, None)
+    logger.info(
+        "Profilo mock '%s' resettato (%s): revisioni/pagamenti/anomalie azzerati",
+        cliente_id, motivo,
+    )
+
+
 @app.post("/api/login")
 def api_login(request: Request, payload: dict[str, Any]):
     """Verifica le credenziali e emette il cookie di sessione firmato.
@@ -2320,6 +2398,8 @@ def api_login(request: Request, payload: dict[str, Any]):
         time.sleep(0.3)  # piccolo freno ai tentativi (oltre al costo PBKDF2)
         logger.warning("Login fallito per l'utente '%s'", username)
         raise HTTPException(status_code=401, detail="credenziali non valide")
+    # cliente demo/mock: la nuova sessione riparte dalle decisioni azzerate
+    _reset_profilo_mock(identity, "login")
     token = _session_token(identity, fingerprint)
     resp = JSONResponse({"ok": True, "utente": identity})
     resp.set_cookie(
@@ -2336,8 +2416,15 @@ def api_login(request: Request, payload: dict[str, Any]):
 
 
 @app.post("/api/logout")
-def api_logout():
-    """Esci dall'app: elimina la sessione e ogni cookie di impersonazione."""
+def api_logout(request: Request):
+    """Esci dall'app: elimina la sessione e ogni cookie di impersonazione.
+
+    Il cliente demo/mock viene resettato QUI oltre che al login, così il
+    profilo riparte vergine anche se la sessione resta valida per giorni nel
+    browser: ogni uscita chiude il cerchio (prossimo login = coda di
+    revisione di nuovo piena).
+    """
+    _reset_profilo_mock(_request_user(request), "logout")
     resp = JSONResponse({"ok": True})
     resp.delete_cookie(_SESSION_COOKIE, path="/")
     resp.delete_cookie(_IMPERSONA_COOKIE, path="/")
