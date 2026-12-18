@@ -1496,27 +1496,35 @@ export default function OverviewDashboard({
           </div>
         )}
 
-        {scadenze?.prossima && (
-          <div
-            className="kpi kpi-hero kpi-click"
-            title="Clic per aprire la dashboard della fonte"
-            onClick={() => onNavigate(scadenze.prossima!.fonte as Tipo)}
-          >
-            <span className="kpi-label">Prossima scadenza</span>
+        {scadenze &&
+          (scadenze.prossima ? (
             <div
-              className="kpi-value"
-              style={(scadenze.giorniProssima ?? 0) < 0 ? { color: '#d63d5e' } : undefined}
+              className={`kpi kpi-hero kpi-click${(scadenze.giorniProssima ?? 0) < 0 ? ' kpi-hero-bad' : ''}`}
+              onClick={() => scadenze.prossima && onNavigate(scadenze.prossima.fonte as Tipo)}
+              title="Clic per aprire la dashboard della fonte"
             >
-              {scadenze.prossima.fornitore || scadenze.prossima.fonte} ·{' '}
-              {scadenze.prossima.scadenza ? scadenze.prossima.scadenza.slice(0, 10) : '—'}
+              <span
+                className="kpi-label"
+                title="Il documento da pagare con la scadenza più vicina; se non ce ne sono di future, la scaduta più recente. Solo lo stato pagamento decide se è pagata"
+              >
+                Prossima scadenza
+              </span>
+              <span className="kpi-value">{eur(num(scadenze.prossima.importo_eur))}</span>
+              <span className="kpi-sub">{scadenze.prossima.fornitore || '—'}</span>
+              <span className="kpi-sub">
+                {dateFmt(scadenze.prossima.scadenza)} ·{' '}
+                {(scadenze.giorniProssima ?? 0) < 0
+                  ? `⚠️ scaduta da ${Math.abs(scadenze.giorniProssima ?? 0)} giorni`
+                  : `tra ${scadenze.giorniProssima ?? 0} giorni`}
+              </span>
             </div>
-            <div className="kpi-sub">
-              {(scadenze.giorniProssima ?? 0) < 0
-                ? `⚠️ scaduta da ${Math.abs(scadenze.giorniProssima ?? 0)} giorni`
-                : `tra ${scadenze.giorniProssima ?? 0} giorni`}
+          ) : (
+            <div className="kpi kpi-hero">
+              <span className="kpi-label">Prossima scadenza</span>
+              <span className="kpi-value kpi-value-sm">Nessuna</span>
+              <span className="kpi-sub">nessun documento da pagare con scadenza</span>
             </div>
-          </div>
-        )}
+          ))}
 
         {scadenze && (
           <div
@@ -1600,22 +1608,22 @@ export default function OverviewDashboard({
 
       <section className="kpis">
         <div className="kpi">
-          <span className="kpi-label">Entrate totali</span>
-          <div className="kpi-value">{eur(kpis.entrate)}</div>
+          <span className="kpi-label" title={`Anni inclusi: ${kpiAnniLabel}`}>
+            Entrate totali · anni {kpiAnniLabel}
+          </span>
+          <span className="kpi-value">{eur(kpis.entrate)}</span>
         </div>
         <div className="kpi">
-          <span className="kpi-label">Uscite totali</span>
-          <div className="kpi-value">{eur(kpis.uscite)}</div>
+          <span className="kpi-label" title={`Anni inclusi: ${kpiAnniLabel}`}>
+            Uscite totali · anni {kpiAnniLabel}
+          </span>
+          <span className="kpi-value">{eur(kpis.uscite)}</span>
         </div>
         <div className="kpi">
-          <span className="kpi-label">Netto</span>
-          <div className="kpi-value" style={{ color: kpis.netto >= 0 ? '#2e9e5b' : '#d63d5e' }}>
-            {eur(kpis.netto)}
-          </div>
-        </div>
-        <div className="kpi">
-          <span className="kpi-label">Anni</span>
-          <div className="kpi-value">{kpiAnniLabel}</div>
+          <span className="kpi-label" title={`Anni inclusi: ${kpiAnniLabel}`}>
+            Netto · anni {kpiAnniLabel}
+          </span>
+          <span className="kpi-value">{eur(kpis.netto)}</span>
         </div>
       </section>
 
