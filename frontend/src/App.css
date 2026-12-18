@@ -256,12 +256,15 @@ body {
   white-space: nowrap;
 }
 
+/* Valori centrati, una riga sola, cifre tabulari: la lunghezza del valore
+   non cambia l'impaginazione e i numeri restano allineati tra loro. Le
+   colonne di testo usano .wrap per andare a capo (regola più avanti). */
 .bollette-table td {
   padding: 10px 12px;
   border-bottom: 1px solid #f3f4f6;
-  white-space: normal;
-  overflow-wrap: anywhere;
-  word-break: break-word;
+  text-align: center;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 
 .bollette-table th.right,
@@ -1721,6 +1724,15 @@ select:focus-visible {
   transition: transform 0.15s ease;
 }
 
+/* Il valore selezionato dentro il trigger non deve mai andare a capo:
+   una riga sola, ellipsis se più lungo dello spazio disponibile. */
+.select-trigger > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .select-menu {
   position: absolute;
   top: calc(100% + 6px);
@@ -1838,6 +1850,20 @@ select:focus-visible {
   background: #fff;
   color: #1f2937;
   font-size: 0.82rem;
+}
+
+/* Nei filtri con Select custom, il valore mostrato (es. "Tutte le
+   categorie") non deve ereditare lo stile delle etichette (minuscolo,
+   uppercase, grigio): stessa dimensione e casing degli altri filtri. */
+.table-filter .select-trigger {
+  font-size: 0.82rem;
+}
+
+.table-filter .select-trigger > span {
+  font-size: 0.82rem;
+  font-weight: 600;
+  text-transform: none;
+  color: #1f2937;
 }
 
 .table-filter input:focus {
@@ -2475,6 +2501,10 @@ select:focus-visible {
     transition: transform 0.25s cubic-bezier(0.22, 1, 0.36, 1);
     box-shadow: 18px 0 48px rgba(15, 23, 42, 0.35);
     padding: 18px 14px calc(18px + env(safe-area-inset-bottom));
+    /* Con tutte le fonti + Azioni aperto il pannello può superare lo
+       schermo: scorre da solo, senza trascinarsi dietro la pagina. */
+    overflow-y: auto;
+    overscroll-behavior: contain;
   }
 
   .sidebar.mobile-open {
@@ -2485,9 +2515,10 @@ select:focus-visible {
     padding: 4px 2px 12px;
   }
 
+  /* Su mobile il pannello è un drawer a scomparsa: il bottone di
+     compressione della colonna desktop non ha senso e toglie spazio. */
   .sidebar-toggle {
-    width: 36px;
-    height: 36px;
+    display: none;
   }
 
   .nav-item {
@@ -2826,4 +2857,335 @@ select:focus-visible {
   background: #e2f0ff;
   border-radius: 6px;
   font-size: 13px;
+}
+
+/* --- Confronto periodi custom (Overview): selettore periodi moderno --- */
+.confronto-sub {
+  margin-top: 1.25rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid rgba(127, 127, 127, 0.25);
+}
+
+.confronto-sub-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.confronto-sub-head h4 {
+  margin: 0 0 6px;
+  font-size: 0.95rem;
+  color: #374151;
+}
+
+.confronto-controls {
+  display: flex;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.confronto-periodi {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+  margin: 6px 0 2px;
+}
+
+.confronto-periodo {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  padding: 6px 8px;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.confronto-periodo:focus-within {
+  border-color: #6366f1;
+  box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.12);
+}
+
+.confronto-periodo-n {
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  background: #e0e7ff;
+  color: #4338ca;
+  font-size: 0.72rem;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.confronto-periodo input[type='month'] {
+  border: 1px solid #d1d5db;
+  border-radius: 8px;
+  padding: 5px 8px;
+  font-size: 0.85rem;
+  background: #fff;
+  color: #1f2937;
+  font-variant-numeric: tabular-nums;
+}
+
+.confronto-periodo-sep {
+  color: #9ca3af;
+  font-size: 0.8rem;
+}
+
+.confronto-periodo-del {
+  padding: 4px 8px;
+  border-radius: 8px;
+}
+
+/* Toggle di espansione del blocco "Confronto periodi custom" (chiuso di
+   default): bottone coerente coi select-trigger, chevron che ruota aperto. */
+.confronto-head-controls {
+  display: flex;
+  gap: 10px;
+  align-items: flex-end;
+  flex-wrap: wrap;
+}
+
+.confronto-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid #d7dce5;
+  background: #fff;
+  color: #111827;
+  border-radius: 10px;
+  padding: 9px 12px;
+  font-size: 0.84rem;
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow: 0 1px 2px rgba(17, 24, 39, 0.05);
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, background 0.15s ease, color 0.15s ease;
+}
+
+.confronto-toggle:hover {
+  background: #f8fafc;
+  border-color: #aab2c0;
+}
+
+.confronto-toggle:focus {
+  outline: none;
+  border-color: #6366f1;
+  box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.16);
+}
+
+.confronto-toggle svg {
+  width: 12px;
+  height: 12px;
+  color: #6b7280;
+  flex: 0 0 auto;
+  transition: transform 0.15s ease;
+}
+
+.confronto-toggle.open {
+  background: #eef2ff;
+  border-color: #c7d2fe;
+  color: #4338ca;
+}
+
+.confronto-toggle.open svg {
+  transform: rotate(180deg);
+  color: #4338ca;
+}
+
+/* --- Budget vs speso (Overview): riepilogo complessivo a mini-card --- */
+.budget-totale {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px;
+  margin: 0.5rem 0 1rem;
+}
+
+.budget-totale-item {
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  align-items: center;
+  text-align: center;
+}
+
+.budget-totale-item > span:first-child {
+  font-size: 0.68rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: #6b7280;
+}
+
+.budget-totale-item b {
+  font-size: 1.05rem;
+  color: #111827;
+  font-variant-numeric: tabular-nums;
+}
+
+.budget-totale-item .barra-budget {
+  width: 100%;
+}
+
+/* --- Obiettivi di risparmio (Overview): barra progresso e form --- */
+.obiettivi-form {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  padding: 12px;
+  margin: 6px 0 0.75rem;
+}
+
+.obiettivi-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.obiettivi-field > span {
+  font-size: 0.68rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: #6b7280;
+}
+
+.obiettivi-field-nome {
+  flex: 1 1 12rem;
+}
+
+.obiettivi-field-importo {
+  flex: 0 1 9rem;
+}
+
+.obiettivi-field-data {
+  flex: 0 1 10.5rem;
+}
+
+.obiettivi-form input {
+  width: 100%;
+  border: 1px solid #d1d5db;
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-size: 0.85rem;
+  background: #fff;
+  color: #1f2937;
+  font-variant-numeric: tabular-nums;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.obiettivi-form input:hover {
+  border-color: #aab2c0;
+}
+
+.obiettivi-form input:focus {
+  outline: none;
+  border-color: #6366f1;
+  box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.16);
+}
+
+.obiettivi-form .etl-btn {
+  align-self: flex-end;
+}
+
+.obiettivo-progresso {
+  min-width: 8rem;
+}
+
+.barra-obiettivo {
+  width: 100%;
+  height: 6px;
+  background: #e5e7eb;
+  border-radius: 999px;
+  overflow: hidden;
+  margin-top: 3px;
+}
+
+.barra-obiettivo div {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.3s ease;
+}
+
+/* Varianti neutrali/brand delle pill di stato (admin-pill) */
+.admin-pill.brand {
+  background: #eef2ff;
+  color: #4338ca;
+}
+
+.admin-pill.mute {
+  background: #f1f5f9;
+  color: #475569;
+}
+
+/* --- Budget vs speso (Overview): anno e mese affiancati --- */
+.budget-picker {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  flex-wrap: wrap;
+}
+
+.budget-picker .month-picker {
+  min-width: 110px;
+}
+
+/* --- Toast di notifica (azioni sugli obiettivi) --- */
+/* Fisso in basso a destra, esce da solo dopo 4 secondi; variante errore
+   rossa. Coerente con admin-pill ok/bad. */
+.toast {
+  position: fixed;
+  bottom: 24px;
+  right: 24px;
+  z-index: 80;
+  background: #ecfdf5;
+  border: 1px solid #a7f3d0;
+  color: #065f46;
+  border-radius: 12px;
+  padding: 10px 16px;
+  font-size: 0.88rem;
+  font-weight: 600;
+  box-shadow: 0 8px 24px rgba(17, 24, 39, 0.18);
+  animation: toast-in 0.25s ease;
+}
+
+.toast-err {
+  background: #fef2f2;
+  border-color: #fecaca;
+  color: #991b1b;
+}
+
+@keyframes toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@media (max-width: 640px) {
+  .toast {
+    left: 16px;
+    right: 16px;
+    bottom: 16px;
+  }
 }

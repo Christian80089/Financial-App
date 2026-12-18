@@ -3403,37 +3403,41 @@ interface ConfrontoResponse {
   raggruppa?: string
   generated_at?: string
 }
-// Default del confronto custom: mese scorso e stesso mese dell'anno prima.
+// Default del confronto custom: due range di 3 mesi — gli ultimi 3 mesi
+// completi e gli stessi 3 mesi dell'anno prima (es. set 2026 – nov 2026 vs
+// set 2025 – nov 2025). Formato backend: range YYYY-MM..YYYY-MM, virgole.
 const defaultPeriodiConfronto = (): string => {
-  const ora = new Date()
-  const y = ora.getFullYear()
-  // mese scorso in 1-based: getMonth() è il corrente 0-based, quindi il
-  // precedente è getMonth() stesso (0 = gennaio → dicembre dell'anno prima).
-  const mm = ora.getMonth() === 0 ? 12 : ora.getMonth()
-  const yy = ora.getMonth() === 0 ? y - 1 : y
-  const p = (a: number, mo: number) => `${a}-${String(mo).padStart(2, '0')}`
-  return `${p(yy - 1, mm)},${p(yy, mm)}`
+  const p = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
+  // ultimo mese completato: primo giorno del mese corrente meno 1 mese
+  const ultimo = new Date()
+  ultimo.setDate(1)
+  ultimo.setMonth(ultimo.getMonth() - 1)
+  const sposta = (mesi: number) => {
+    const x = new Date(ultimo)
+    x.setMonth(x.getMonth() + mesi)
+    return p(x)
+  }
+  return `${sposta(-2)}..${sposta(0)},${sposta(-14)}..${sposta(-12)}`
 }
 
-// Previsioni di liquidità (backend routers/previsioni.py): voci 'nota'
-// (scadenze future certe da pagare) e 'stimata' (ricorrenze inferite dallo
-// storico: cadenza per fonte, importo mediana per documento).
-interface PrevisioniVoce {
-  tipo: string
-  come: string
-  fonte?: string | null
-  fornitore?: string | null
-  importo: number
-  data: string
+// Righe del selettore del confronto custom: 'da' obbligatorio, 'a' opzionale
+// (se manca o coincide è un mese singolo). La serializzazione produce il
+// formato del backend (routers/confronto.py): 'YYYY-MM' o 'YYYY-MM..YYYY-MM',
+// più periodi separati da virgola; un range inserito al contrario viene
+// normalizzato in ordine crescente.
+interface PeriodoConfrontoInput {
+  da: string
+  a: string
 }
-interface PrevisioniResponse {
-  oggi: string
-  fine: string
-  orizzonte_giorni: number
-  voci: PrevisioniVoce[]
-  proiezione: { entrate: number; uscite: number; netto: number }
-  per_fonte?: { fonte: string; entrate: number; uscite: number; n: number }[]
-}
+const serializePeriodiConfronto = (righe: PeriodoConfrontoInput[]): string =>
+  righe
+    .filter((r) => r.da)
+    .map((r) => {
+      if (!r.a || r.a === r.da) return r.da
+      const [x, y] = [r.da, r.a].sort()
+      return `${x}..${y}`
+    })
+    .join(',')
 // Budget consuntivo per fonte (backend routers/budget.py): budget impostato
 // vs speso reale, finestra del mese o dell'anno per le fonti annuali.
 interface BudgetConsumoTotale {
@@ -3524,17 +3528,23 @@ function OverviewDashboard({
   // Scadenze dei documenti (prossima scadenza, da pagare/scadute): caricate
   // insieme all'overview; le scadute restano visibili.
   const [scadenzeRows, setScadenzeRows] = useState<ScadenzaRow[] | null>(null)
-  // Confronto multi-periodo custom: input dei periodi, raggruppamento e stato.
-  const [confrontoInput, setConfrontoInput] = useState(defaultPeriodiConfronto())
+  // Confronto multi-periodo custom: righe di periodi (fino a 4, come il
+  // backend), raggruppamento e stato. Il default è lo stesso della prima
+  // chiamata: due range di 3 mesi (ultimi 3 mesi completi e stessi 3 mesi
+  // dell'anno prima).
+  const [confrontoPeriodi, setConfrontoPeriodi] = useState<PeriodoConfrontoInput[]>(() =>
+    defaultPeriodiConfronto().split(',').map((per) => {
+      const [da, a] = per.split('..')
+      return { da: da ?? '', a: a ?? '' }
+    })
+  )
   const [confrontoRaggruppa, setConfrontoRaggruppa] = useState<'fonte' | 'categoria'>('fonte')
   const [confrontoDati, setConfrontoDati] = useState<ConfrontoResponse | null>(null)
   const [confrontoLoading, setConfrontoLoading] = useState(false)
   const [confrontoErrore, setConfrontoErrore] = useState<string | null>(null)
-  // Previsioni di liquidità: orizzonte selezionato e stato.
-  const [previsioniGiorni, setPrevisioniGiorni] = useState(90)
-  const [previsioniDati, setPrevisioniDati] = useState<PrevisioniResponse | null>(null)
-  const [previsioniLoading, setPrevisioniLoading] = useState(false)
-  const [previsioniErrore, setPrevisioniErrore] = useState<string | null>(null)
+  // Blocco "Confronto periodi custom": chiuso di default, si apre col toggle
+  // nella card; i 2 periodi preimpostati restano in memoria anche chiuso.
+  const [confrontoCustomOpen, setConfrontoCustomOpen] = useState(false)
   // Budget consuntivo: mese di riferimento (default mese corrente).
   const [budgetAnno, setBudgetAnno] = useState(() => new Date().getFullYear())
   const [budgetMese, setBudgetMese] = useState(() => new Date().getMonth() + 1)
@@ -3549,7 +3559,24 @@ function OverviewDashboard({
   const [obiettivoImporto, setObiettivoImporto] = useState('')
   const [obiettivoData, setObiettivoData] = useState('')
   const [obiettiviBusy, setObiettiviBusy] = useState(false)
+  // Notifica toast delle azioni sugli obiettivi (creazione/eliminazione):
+  // non è più testo inline nella card, fluttua in basso a destra e scompare
+  // da sola dopo 4 secondi; la variante errore è rossa.
   const [obiettiviMsg, setObiettiviMsg] = useState<string | null>(null)
+  const [obiettiviMsgTipo, setObiettiviMsgTipo] = useState<'ok' | 'err'>('ok')
+  const obiettiviMsgTimer = useRef<number | null>(null)
+  const notificaObiettivi = (msg: string, tipo: 'ok' | 'err' = 'ok') => {
+    setObiettiviMsg(msg)
+    setObiettiviMsgTipo(tipo)
+    if (obiettiviMsgTimer.current) window.clearTimeout(obiettiviMsgTimer.current)
+    obiettiviMsgTimer.current = window.setTimeout(() => setObiettiviMsg(null), 4000)
+  }
+  useEffect(() => {
+    // alla chiusura della vista non deve restare un timer appeso
+    return () => {
+      if (obiettiviMsgTimer.current) window.clearTimeout(obiettiviMsgTimer.current)
+    }
+  }, [])
 
   const load = (refresh = false) => {
     void loadCachedJson<OverviewResponse>(
@@ -3592,18 +3619,15 @@ function OverviewDashboard({
     caricaConfronto(defaultPeriodiConfronto(), 'fonte')
   }, [])
 
-  // Previsioni di liquidità: cache client per URL completa (orizzonte incluso).
-  const caricaPrevisioni = (giorni: number) => {
-    setPrevisioniLoading(true)
-    setPrevisioniErrore(null)
-    void ensureClientCache<PrevisioniResponse>(`/api/previsioni?giorni=${giorni}`)
-      .then((j) => setPrevisioniDati(j))
-      .catch((e) => {
-        setPrevisioniDati(null)
-        setPrevisioniErrore(e instanceof Error ? e.message : 'errore caricamento previsioni')
-      })
-      .finally(() => setPrevisioniLoading(false))
-  }
+  // Righe del selettore dei periodi custom: modifica di un campo, aggiunta
+  // (massimo 4, come il backend) e rimozione (minimo 1). La serializzazione
+  // avviene al click su Confronta o sui chip di raggruppamento.
+  const setPeriodoConfronto = (i: number, campo: 'da' | 'a', v: string) =>
+    setConfrontoPeriodi((righe) => righe.map((r, j) => (j === i ? { ...r, [campo]: v } : r)))
+  const aggiungiPeriodoConfronto = () =>
+    setConfrontoPeriodi((righe) => (righe.length < 4 ? [...righe, { da: '', a: '' }] : righe))
+  const rimuoviPeriodoConfronto = (i: number) =>
+    setConfrontoPeriodi((righe) => (righe.length > 1 ? righe.filter((_, j) => j !== i) : righe))
 
   // Budget consuntivo per fonte del mese scelto.
   const caricaBudgetConsumo = (anno: number, mese: number) => {
@@ -3631,7 +3655,6 @@ function OverviewDashboard({
       .finally(() => setObiettiviLoading(false))
   }
   useEffect(() => {
-    caricaPrevisioni(previsioniGiorni)
     caricaBudgetConsumo(budgetAnno, budgetMese)
     caricaObiettivi()
   }, [])
@@ -3642,7 +3665,7 @@ function OverviewDashboard({
     const nome = obiettivoNome.trim()
     const target = num(obiettivoImporto)
     if (!nome || !obiettivoData || target <= 0) {
-      setObiettiviMsg('nome, importo e data target sono obbligatori')
+      notificaObiettivi('nome, importo e data target sono obbligatori', 'err')
       return
     }
     setObiettiviBusy(true)
@@ -3656,10 +3679,13 @@ function OverviewDashboard({
       setObiettivoNome('')
       setObiettivoImporto('')
       setObiettivoData('')
-      setObiettiviMsg('obiettivo creato')
+      notificaObiettivi('obiettivo creato')
       caricaObiettivi()
     } catch (e) {
-      setObiettiviMsg(e instanceof Error ? e.message : 'errore creazione obiettivo')
+      notificaObiettivi(
+        e instanceof Error ? e.message : 'errore creazione obiettivo',
+        'err'
+      )
     } finally {
       setObiettiviBusy(false)
     }
@@ -3672,75 +3698,55 @@ function OverviewDashboard({
       deleteClientCache('/api/obiettivi')
       caricaObiettivi()
     } catch (e) {
-      setObiettiviMsg(e instanceof Error ? e.message : 'errore eliminazione obiettivo')
+      notificaObiettivi(
+        e instanceof Error ? e.message : 'errore eliminazione obiettivo',
+        'err'
+      )
     } finally {
       setObiettiviBusy(false)
     }
   }
 
-  // Voci delle previsioni: tabella ordinata per data (l'ordine è del server).
-  const renderPrevisioni = () => {
-    const pdati = previsioniDati
-    if (!pdati || !pdati.voci.length) return null
-    const pro = pdati.proiezione
-    return (
-      <>
-        <p className="hint" style={{ margin: '0.5rem 0' }}>
-          Proiezione {dateFmt(pdati.oggi)} → {dateFmt(pdati.fine)}: entrate <b>{eur(pro.entrate)}</b>{' '}
-          · uscite <b>{eur(pro.uscite)}</b> · netto <b>{eur(pro.netto)}</b>
-        </p>
-        <div className="table-wrapper">
-          <table className="bollette-table">
-            <thead>
-              <tr>
-                <th>Data</th>
-                <th>Tipo</th>
-                <th>Come</th>
-                <th>Fonte</th>
-                <th>Fornitore</th>
-                <th className="right">Importo</th>
-              </tr>
-            </thead>
-            <tbody>
-              {pdati.voci.map((v, i) => (
-                <tr key={`${v.data}-${v.fonte ?? ''}-${i}`}>
-                  <td>{dateFmt(v.data)}</td>
-                  <td>{v.tipo === 'entrata' ? 'Entrata' : 'Uscita'}</td>
-                  <td>{v.come === 'nota' ? 'nota (certa)' : 'stimata'}</td>
-                  <td>{v.fonte ?? '—'}</td>
-                  <td>{v.fornitore ?? '—'}</td>
-                  <td className="right">
-                    {v.tipo === 'entrata' ? '+' : '−'} {eur(v.importo)}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </>
-    )
-  }
-
-  // Budget consuntivo: totale complessivo + riga per fonte.
+  // Budget consuntivo: riepilogo complessivo a mini-card (budget, speso,
+  // residuo, utilizzo con barra colorata per stato), poi la tabella per fonte
+  // con barra di utilizzo e stato in pill.
   const renderBudgetConsumo = () => {
     const bdati = budgetConsumo
     if (!bdati) return null
     const tot = bdati.totale
+    const pillCls = (stato: string) =>
+      stato === 'superato' ? 'bad' : stato === 'vicino' ? 'warn' : stato === 'sotto' ? 'ok' : 'mute'
+    const barCls = (stato: string) =>
+      stato === 'superato' ? 'barra-budget-over' : stato === 'vicino' ? 'barra-budget-warn' : ''
+    const pctBar = (pct: number | null) => `${Math.min(100, Math.max(0, pct ?? 0))}%`
     return (
       <>
-        <p className="hint" style={{ margin: '0.5rem 0' }}>
-          Complessivo {MESI[bdati.mese - 1]} {bdati.anno}: budget{' '}
-          <b>{tot.budget_eur !== null ? eur(tot.budget_eur) : 'n.d.'}</b> · speso{' '}
-          <b>{eur(tot.speso_eur ?? 0)}</b>
-          {tot.residuo_eur !== null ? (
-            <>
-              {' '}· residuo <b>{eur(tot.residuo_eur)}</b>
-            </>
-          ) : null}{' '}
-          · utilizzo{' '}
-          <b>{tot.utilizzo_pct !== null ? `${decFmt(tot.utilizzo_pct, 1)}%` : 'n.d.'}</b> —{' '}
-          {STATO_LABEL[tot.stato] ?? tot.stato}
-        </p>
+        <div className="budget-totale">
+          <div className="budget-totale-item">
+            <span>
+              Budget — {MESI[bdati.mese - 1]} {bdati.anno}
+            </span>
+            <b>{tot.budget_eur !== null ? eur(tot.budget_eur) : 'n.d.'}</b>
+          </div>
+          <div className="budget-totale-item">
+            <span>Speso</span>
+            <b>{eur(tot.speso_eur ?? 0)}</b>
+          </div>
+          <div className="budget-totale-item">
+            <span>Residuo</span>
+            <b>{tot.residuo_eur !== null ? eur(tot.residuo_eur) : '—'}</b>
+          </div>
+          <div className="budget-totale-item">
+            <span>Utilizzo</span>
+            <b>{tot.utilizzo_pct !== null ? `${decFmt(tot.utilizzo_pct, 1)}%` : 'n.d.'}</b>
+            {tot.utilizzo_pct !== null && (
+              <div className={`barra-budget ${barCls(tot.stato)}`}>
+                <div style={{ width: pctBar(tot.utilizzo_pct) }} />
+              </div>
+            )}
+            <span className="hint">{STATO_LABEL[tot.stato] ?? tot.stato}</span>
+          </div>
+        </div>
         <div className="table-wrapper">
           <table className="bollette-table">
             <thead>
@@ -3750,20 +3756,31 @@ function OverviewDashboard({
                 <th className="right">Budget</th>
                 <th className="right">Speso</th>
                 <th className="right">Residuo</th>
-                <th className="right">Utilizzo</th>
+                <th>Utilizzo</th>
                 <th>Stato</th>
               </tr>
             </thead>
             <tbody>
               {bdati.righe.map((r) => (
                 <tr key={r.fonte}>
-                  <td>{r.fonte}</td>
+                  <td className="wrap">{r.fonte}</td>
                   <td>{r.tipo === 'annuale' ? 'anno' : 'mese'}</td>
                   <td className="right">{r.budget_eur !== null ? eur(r.budget_eur) : 'n.d.'}</td>
                   <td className="right">{r.speso_eur !== null ? eur(r.speso_eur) : 'n.d.'}</td>
                   <td className="right">{r.residuo_eur !== null ? eur(r.residuo_eur) : '—'}</td>
-                  <td className="right">{r.utilizzo_pct !== null ? `${decFmt(r.utilizzo_pct, 1)}%` : '—'}</td>
-                  <td>{STATO_LABEL[r.stato] ?? r.stato}</td>
+                  <td>
+                    <span className="hint nw">
+                      {r.utilizzo_pct !== null ? `${decFmt(r.utilizzo_pct, 1)}%` : '—'}
+                    </span>
+                    {r.utilizzo_pct !== null && (
+                      <div className={`barra-budget ${barCls(r.stato)}`}>
+                        <div style={{ width: pctBar(r.utilizzo_pct) }} />
+                      </div>
+                    )}
+                  </td>
+                  <td>
+                    <span className={`admin-pill ${pillCls(r.stato)}`}>{STATO_LABEL[r.stato] ?? r.stato}</span>
+                  </td>
                 </tr>
               ))}
               {!bdati.righe.length && (
@@ -3778,10 +3795,15 @@ function OverviewDashboard({
     )
   }
 
-  // Obiettivi di risparmio: barra di progresso + eliminazione.
+  // Obiettivi di risparmio: barra di progresso con percentuale (colore per
+  // stato), stato in pill e azione di eliminazione per riga.
   const renderObiettivi = () => {
     const odati = obiettiviDati
     if (!odati || !odati.righe.length) return null
+    const pill = (stato: string) =>
+      stato === 'raggiunto' ? 'ok' : stato === 'scaduto' ? 'bad' : 'brand'
+    const coloreBarra = (stato: string) =>
+      stato === 'raggiunto' ? '#10b981' : stato === 'scaduto' ? '#ef4444' : '#6366f1'
     return (
       <div className="table-wrapper">
         <table className="bollette-table">
@@ -3799,38 +3821,32 @@ function OverviewDashboard({
           <tbody>
             {odati.righe.map((o) => (
               <tr key={o.id}>
-                <td>{o.nome}</td>
+                <td className="wrap">{o.nome}</td>
                 <td className="right">{eur(o.importo_target_eur)}</td>
                 <td className="right">{eur(o.risparmiato_eur)}</td>
-                <td style={{ minWidth: '8rem' }}>
-                  <span className="hint">{o.pct !== null ? `${decFmt(o.pct, 1)}%` : 'n.d.'}</span>
-                  <div
-                    style={{
-                      height: '0.4rem',
-                      background: 'rgba(127,127,127,.25)',
-                      borderRadius: '0.2rem',
-                      overflow: 'hidden',
-                    }}
-                  >
+                <td className="obiettivo-progresso">
+                  <span className="hint nw">{o.pct !== null ? `${decFmt(o.pct, 1)}%` : 'n.d.'}</span>
+                  <div className="barra-obiettivo">
                     <div
                       style={{
                         width: `${Math.min(100, Math.max(0, o.pct ?? 0))}%`,
-                        height: '100%',
-                        background:
-                          o.stato === 'raggiunto' ? '#3fbf7f' : o.stato === 'scaduto' ? '#e0562f' : '#36a2eb',
+                        background: coloreBarra(o.stato),
                       }}
                     />
                   </div>
                 </td>
-                <td>{dateFmt(o.data_target)}</td>
-                <td>{STATO_LABEL[o.stato] ?? o.stato}</td>
+                <td className="nw">{dateFmt(o.data_target)}</td>
+                <td>
+                  <span className={`admin-pill ${pill(o.stato)}`}>{STATO_LABEL[o.stato] ?? o.stato}</span>
+                </td>
                 <td>
                   <button
                     type="button"
-                    className="filter-reset"
+                    className="filter-reset confronto-periodo-del"
                     disabled={obiettiviBusy}
                     onClick={() => void eliminaObiettivo(o.id)}
                     aria-label={`Elimina obiettivo ${o.nome}`}
+                    title="Elimina obiettivo"
                   >
                     ✕
                   </button>
@@ -4789,15 +4805,35 @@ function OverviewDashboard({
                   Confronto periodi — {monthLabel(mom.lastKey)}{' '}
                   <span className="hint">vs mese precedente e stesso mese dell'anno prima (Δ€ e Δ%)</span>
                 </h3>
-                <label className="month-picker">
-                  <span>Mese di riferimento</span>
-                  <Select
-                    value={mom.lastKey}
-                    options={mom.mesi.map((k) => ({ value: k, label: monthLabel(k) }))}
-                    onChange={(v) => setMeseConfronto(String(v))}
-                    ariaLabel="Mese di riferimento del confronto"
-                  />
-                </label>
+                <div className="confronto-head-controls">
+                  <label className="month-picker">
+                    <span>Mese di riferimento</span>
+                    <Select
+                      value={mom.lastKey}
+                      options={mom.mesi.map((k) => ({ value: k, label: monthLabel(k) }))}
+                      onChange={(v) => setMeseConfronto(String(v))}
+                      ariaLabel="Mese di riferimento del confronto"
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    className={`confronto-toggle ${confrontoCustomOpen ? 'open' : ''}`}
+                    onClick={() => setConfrontoCustomOpen((v) => !v)}
+                    aria-expanded={confrontoCustomOpen}
+                    aria-controls="confronto-custom"
+                  >
+                    Periodi custom
+                    <svg viewBox="0 0 12 12" aria-hidden="true">
+                      <path
+                        d="M2.5 4.5 6 8l3.5-3.5"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="1.6"
+                        strokeLinecap="round"
+                      />
+                    </svg>
+                  </button>
+                </div>
               </div>
               <div className="table-wrapper">
               <table className="bollette-table">
@@ -4851,92 +4887,93 @@ function OverviewDashboard({
                 </tbody>
               </table>
               </div>
+              {confrontoCustomOpen && (
+              <div className="confronto-sub" id="confronto-custom">
+                <div className="confronto-sub-head">
+                  <h4>
+                    Confronto periodi custom{' '}
+                    <span className="hint">fino a 4 periodi: un mese o un range di mesi</span>
+                  </h4>
+                  <div className="confronto-controls">
+                    <Chip
+                      active={confrontoRaggruppa === 'fonte'}
+                      onClick={() => {
+                        setConfrontoRaggruppa('fonte')
+                        caricaConfronto(serializePeriodiConfronto(confrontoPeriodi), 'fonte')
+                      }}
+                    >
+                      Fonte
+                    </Chip>{' '}
+                    <Chip
+                      active={confrontoRaggruppa === 'categoria'}
+                      onClick={() => {
+                        setConfrontoRaggruppa('categoria')
+                        caricaConfronto(serializePeriodiConfronto(confrontoPeriodi), 'categoria')
+                      }}
+                    >
+                      Categoria
+                    </Chip>{' '}
+                    <button
+                      type="button"
+                      className="etl-btn"
+                      onClick={() =>
+                        caricaConfronto(serializePeriodiConfronto(confrontoPeriodi), confrontoRaggruppa)
+                      }
+                      disabled={confrontoLoading || !confrontoPeriodi.some((r) => r.da)}
+                    >
+                      {confrontoLoading ? 'Calcolo…' : 'Confronta'}
+                    </button>
+                  </div>
+                </div>
+                <div className="confronto-periodi">
+                  {confrontoPeriodi.map((p, i) => (
+                    <div className="confronto-periodo" key={i}>
+                      <span className="confronto-periodo-n" aria-hidden="true">
+                        {i + 1}
+                      </span>
+                      <input
+                        type="month"
+                        value={p.da}
+                        onChange={(e) => setPeriodoConfronto(i, 'da', e.target.value)}
+                        aria-label={`Periodo ${i + 1}: mese iniziale`}
+                      />
+                      <span className="confronto-periodo-sep" aria-hidden="true">
+                        →
+                      </span>
+                      <input
+                        type="month"
+                        value={p.a}
+                        onChange={(e) => setPeriodoConfronto(i, 'a', e.target.value)}
+                        aria-label={`Periodo ${i + 1}: mese finale (opzionale)`}
+                        title="Opzionale: vuoto = mese singolo"
+                      />
+                      <button
+                        type="button"
+                        className="filter-reset confronto-periodo-del"
+                        onClick={() => rimuoviPeriodoConfronto(i)}
+                        disabled={confrontoPeriodi.length <= 1}
+                        aria-label={`Rimuovi periodo ${i + 1}`}
+                        title="Rimuovi periodo"
+                      >
+                        ✕
+                      </button>
+                    </div>
+                  ))}
+                  <button
+                    type="button"
+                    className="etl-btn confronto-periodo-add"
+                    onClick={aggiungiPeriodoConfronto}
+                    disabled={confrontoPeriodi.length >= 4}
+                  >
+                    + Aggiungi periodo
+                  </button>
+                </div>
+                {confrontoErrore && <p className="hint">{confrontoErrore}</p>}
+                {renderConfronto()}
+              </div>
+              )}
             </section>
           )}
-
-          <section className="card confronto-card">
-            <div className="confronto-head">
-              <h3>
-                Confronto periodi custom{' '}
-                <span className="hint">
-                  mesi o range (YYYY-MM..YYYY-MM), fino a 4 periodi — aggregato dal server
-                </span>
-              </h3>
-              <div
-                style={{
-                  display: 'flex',
-                  gap: '0.5rem',
-                  flexWrap: 'wrap',
-                  alignItems: 'center',
-                }}
-              >
-                <input
-                  type="text"
-                  value={confrontoInput}
-                  onChange={(e) => setConfrontoInput(e.target.value)}
-                  placeholder="es. 2025-09..2025-11,2026-09"
-                  aria-label="Periodi da confrontare"
-                  style={{ flex: '1 1 14rem' }}
-                />
-                <Chip
-                  active={confrontoRaggruppa === 'fonte'}
-                  onClick={() => {
-                    setConfrontoRaggruppa('fonte')
-                    caricaConfronto(confrontoInput, 'fonte')
-                  }}
-                >
-                  Fonte
-                </Chip>{' '}
-                <Chip
-                  active={confrontoRaggruppa === 'categoria'}
-                  onClick={() => {
-                    setConfrontoRaggruppa('categoria')
-                    caricaConfronto(confrontoInput, 'categoria')
-                  }}
-                >
-                  Categoria
-                </Chip>{' '}
-                <button
-                  type="button"
-                  className="etl-btn"
-                  onClick={() => caricaConfronto(confrontoInput, confrontoRaggruppa)}
-                  disabled={confrontoLoading}
-                >
-                  {confrontoLoading ? 'Calcolo…' : 'Confronta'}
-                </button>
-              </div>
-            </div>
-            {confrontoErrore && <p className="hint">{confrontoErrore}</p>}
-            {renderConfronto()}
-          </section>
-
-          <section className="card confronto-card">
-            <div className="confronto-head">
-              <h3>
-                Previsioni di liquidità{' '}
-                <span className="hint">
-                  scadenze future certe + ricorrenze stimate dallo storico (mediana per fonte)
-                </span>
-              </h3>
-              <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
-                {[30, 60, 90, 180].map((g) => (
-                  <Chip
-                    key={g}
-                    active={previsioniGiorni === g}
-                    onClick={() => {
-                      setPrevisioniGiorni(g)
-                      caricaPrevisioni(g)
-                    }}
-                  >
-                    {g}gg
-                  </Chip>
-                ))}
-              </div>
-            </div>
-            {previsioniErrore && <p className="hint">{previsioniErrore}</p>}
-            {previsioniLoading && !previsioniDati && <p className="hint">calcolo in corso…</p>}
-            {renderPrevisioni()}
-          </section>
 
           <section className="card confronto-card">
             <div className="confronto-head">
@@ -4944,30 +4981,36 @@ function OverviewDashboard({
                 Budget vs speso{' '}
                 <span className="hint">consuntivo per fonte; le fonti annuali confrontano l'intero anno</span>
               </h3>
-              <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
-                <Select
-                  value={budgetAnno}
-                  options={Array.from({ length: 6 }, (_, i) => {
-                    const y = new Date().getFullYear() - i
-                    return { value: y, label: String(y) }
-                  })}
-                  onChange={(v) => {
-                    const a = Number(v)
-                    setBudgetAnno(a)
-                    caricaBudgetConsumo(a, budgetMese)
-                  }}
-                  ariaLabel="Anno del consuntivo budget"
-                />{' '}
-                <Select
-                  value={budgetMese}
-                  options={MESI.map((m, i) => ({ value: i + 1, label: m }))}
-                  onChange={(v) => {
-                    const m = Number(v)
-                    setBudgetMese(m)
-                    caricaBudgetConsumo(budgetAnno, m)
-                  }}
-                  ariaLabel="Mese del consuntivo budget"
-                />
+              <div className="budget-picker">
+                <label className="month-picker">
+                  <span>Anno</span>
+                  <Select
+                    value={budgetAnno}
+                    options={Array.from({ length: 6 }, (_, i) => {
+                      const y = new Date().getFullYear() - i
+                      return { value: y, label: String(y) }
+                    })}
+                    onChange={(v) => {
+                      const a = Number(v)
+                      setBudgetAnno(a)
+                      caricaBudgetConsumo(a, budgetMese)
+                    }}
+                    ariaLabel="Anno del consuntivo budget"
+                  />
+                </label>
+                <label className="month-picker">
+                  <span>Mese</span>
+                  <Select
+                    value={budgetMese}
+                    options={MESI.map((m, i) => ({ value: i + 1, label: m }))}
+                    onChange={(v) => {
+                      const m = Number(v)
+                      setBudgetMese(m)
+                      caricaBudgetConsumo(budgetAnno, m)
+                    }}
+                    ariaLabel="Mese del consuntivo budget"
+                  />
+                </label>
               </div>
             </div>
             {budgetErrore && <p className="hint">{budgetErrore}</p>}
@@ -4984,30 +5027,35 @@ function OverviewDashboard({
                 </span>
               </h3>
             </div>
-            <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
-              <input
-                type="text"
-                value={obiettivoNome}
-                onChange={(e) => setObiettivoNome(e.target.value)}
-                placeholder="nome (es. Fondo emergenza)"
-                aria-label="Nome dell'obiettivo"
-                style={{ flex: '1 1 12rem' }}
-              />
-              <input
-                type="number"
-                step="0.01"
-                value={obiettivoImporto}
-                onChange={(e) => setObiettivoImporto(e.target.value)}
-                placeholder="target €"
-                aria-label="Importo target dell'obiettivo"
-                style={{ width: '8rem' }}
-              />
-              <input
-                type="date"
-                value={obiettivoData}
-                onChange={(e) => setObiettivoData(e.target.value)}
-                aria-label="Data target dell'obiettivo"
-              />
+            <div className="obiettivi-form">
+              <label className="obiettivi-field obiettivi-field-nome">
+                <span>Nome</span>
+                <input
+                  type="text"
+                  value={obiettivoNome}
+                  onChange={(e) => setObiettivoNome(e.target.value)}
+                  placeholder="es. Fondo emergenza"
+                />
+              </label>
+              <label className="obiettivi-field obiettivi-field-importo">
+                <span>Target €</span>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  value={obiettivoImporto}
+                  onChange={(e) => setObiettivoImporto(e.target.value)}
+                  placeholder="es. 5000"
+                />
+              </label>
+              <label className="obiettivi-field obiettivi-field-data">
+                <span>Entro il</span>
+                <input
+                  type="date"
+                  value={obiettivoData}
+                  onChange={(e) => setObiettivoData(e.target.value)}
+                />
+              </label>
               <button
                 type="button"
                 className="etl-btn"
@@ -5017,8 +5065,16 @@ function OverviewDashboard({
                 {obiettiviBusy ? '…' : 'Aggiungi'}
               </button>
             </div>
-            {obiettiviMsg && <p className="hint">{obiettiviMsg}</p>}
             {obiettiviErrore && <p className="hint">{obiettiviErrore}</p>}
+            {obiettiviMsg && (
+              <div
+                className={`toast ${obiettiviMsgTipo === 'err' ? 'toast-err' : ''}`}
+                role="status"
+                aria-live="polite"
+              >
+                {obiettiviMsg}
+              </div>
+            )}
             {obiettiviLoading && !obiettiviDati && <p className="hint">caricamento…</p>}
             {renderObiettivi()}
           </section>
@@ -7672,7 +7728,7 @@ function App() {
           className="mobile-menu-btn"
           aria-label="Apri menu di navigazione"
           aria-expanded={mobileMenuOpen}
-          onClick={() => setMobileMenuOpen(true)}
+          onClick={() => setMobileMenuOpen((v) => !v)}
         >
           ☰
         </button>
@@ -7682,7 +7738,6 @@ function App() {
       )}
       <aside
         className={`sidebar${collapsed ? ' sidebar-collapsed' : ''}${mobileMenuOpen ? ' mobile-open' : ''}`}
-        onClickCapture={() => setMobileMenuOpen(false)}
       >
         <div className="sidebar-header">
           <span className="sidebar-logo">🪙</span>
@@ -7701,6 +7756,7 @@ function App() {
             onClick={() => {
               setAdminOpen(false)
               setTipo('overview')
+              setMobileMenuOpen(false)
             }}
             onPointerEnter={() => prewarmPage('overview')}
             onFocus={() => prewarmPage('overview')}
@@ -7718,6 +7774,7 @@ function App() {
               onClick={() => {
                 setAdminOpen(false)
                 setTipo(t)
+                setMobileMenuOpen(false)
               }}
               onPointerEnter={() => prewarmPage(t)}
               onFocus={() => prewarmPage(t)}
@@ -7750,7 +7807,10 @@ function App() {
             <div className="nav-group-items">
               <button
                 className="nav-item nav-etl"
-                onClick={() => setRevOpen(true)}
+                onClick={() => {
+                  setMobileMenuOpen(false)
+                  setRevOpen(true)
+                }}
                 title="Documenti estratti in attesa di conferma: finché non sono confermati non compaiono nelle dashboard (i rigettati restano esclusi)"
               >
                 <span className="nav-icon">🧾</span>
@@ -7761,7 +7821,10 @@ function App() {
               </button>
               <button
                 className={`nav-item nav-etl${exportOpen ? ' nav-item-active' : ''}`}
-                onClick={() => setExportOpen(true)}
+                onClick={() => {
+                  setMobileMenuOpen(false)
+                  setExportOpen(true)
+                }}
                 title="Esporta la dashboard corrente in PDF, i dati in Excel o entrambi"
               >
                 <span className="nav-icon">📤</span>
@@ -7769,7 +7832,10 @@ function App() {
               </button>
               <button
                 className={`nav-item nav-etl${etlOpen ? ' nav-item-active' : ''}`}
-                onClick={() => setEtlOpen(true)}
+                onClick={() => {
+                  setMobileMenuOpen(false)
+                  setEtlOpen(true)
+                }}
                 title="Lancia l'elaborazione ETL (01 Estrazione → 02 Trasformazione; la view è allineata in coda al 02)"
               >
                 <span className="nav-icon">⚙️</span>
@@ -7777,7 +7843,10 @@ function App() {
               </button>
               <button
                 className={`nav-item nav-etl${fontiOpen ? ' nav-item-active' : ''}`}
-                onClick={() => setFontiOpen(true)}
+                onClick={() => {
+                  setMobileMenuOpen(false)
+                  setFontiOpen(true)
+                }}
                 title="Attiva e disattiva le fonti del tuo cliente; il limite attivazioni dipende dal piano"
               >
                 <span className="nav-icon">🔌</span>
@@ -7786,7 +7855,10 @@ function App() {
               {isAdmin && (
                 <button
                   className={`nav-item nav-etl${adminOpen ? ' nav-item-active' : ''}`}
-                  onClick={() => setAdminOpen(true)}
+                  onClick={() => {
+                    setMobileMenuOpen(false)
+                    setAdminOpen(true)
+                  }}
                   title="Pagina dedicata alla gestione di clienti, utenti, abbonamenti e credenziali (solo admin)"
                 >
                   <span className="nav-icon">🛠️</span>
@@ -7796,7 +7868,10 @@ function App() {
               {hasProfilo && (
                 <button
                   className={`nav-item nav-etl${profiloOpen ? ' nav-item-active' : ''}`}
-                  onClick={() => setProfiloOpen(true)}
+                  onClick={() => {
+                    setMobileMenuOpen(false)
+                    setProfiloOpen(true)
+                  }}
                   title="I dati del tuo account: cliente, piano e gestione della tua password"
                 >
                   <span className="nav-icon">👤</span>
