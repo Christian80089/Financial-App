@@ -6,7 +6,7 @@
 // i formattatori e le chiavi di granularità (granKey/granLabel) in
 // ../lib/format.
 
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { Bar, Doughnut, Line } from '../charts'
 import type { ChartData, ChartOptions } from '../charts'
@@ -2040,18 +2040,20 @@ export default function OverviewDashboard({
                     <td className="wrap">
                       {fi ? (
                         <button
-                          className="badge"
-                          style={{ background: catColorOf(r.sottocategoria || r.categoria) }}
+                          className="badge badge-cat badge-cat-click"
+                          style={{ '--c': catColorOf(r.sottocategoria || r.categoria) } as CSSProperties}
                           title="Clic per aprire la dashboard della fonte"
                           onClick={() => onNavigate(fi.pagina)}
                         >
+                          <span className="badge-cat-dot" aria-hidden="true" />
                           {fi.icona} {fi.label}
                         </button>
                       ) : (
                         <span
-                          className="badge"
-                          style={{ background: catColorOf(r.categoria) }}
+                          className="badge badge-cat"
+                          style={{ '--c': catColorOf(r.categoria) } as CSSProperties}
                         >
+                          <span className="badge-cat-dot" aria-hidden="true" />
                           {badgeCat(r)}
                         </span>
                       )}

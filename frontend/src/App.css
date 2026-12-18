@@ -308,6 +308,36 @@ body {
   border-radius: 999px;
 }
 
+/* Categoria nella tabella Dettaglio: pill tinta unita col colore della
+   categoria (via --c inline), testo sempre leggibile anche su colori chiari
+   come il giallo, con pallino colore per riconoscimento rapido. */
+.badge-cat {
+  background: color-mix(in srgb, var(--c) 12%, #fff);
+  border: 1px solid color-mix(in srgb, var(--c) 45%, #fff);
+  color: color-mix(in srgb, var(--c) 72%, #1f2937);
+  white-space: nowrap;
+}
+
+.badge-cat .badge-cat-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--c);
+  margin-right: 5px;
+  vertical-align: middle;
+}
+
+.badge-cat-click {
+  cursor: pointer;
+  transition: box-shadow 0.15s ease, background 0.15s ease;
+}
+
+.badge-cat-click:hover {
+  background: color-mix(in srgb, var(--c) 22%, #fff);
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.12);
+}
+
 /* --- Expanded detail --- */
 .detail-row td {
   background: #f8faff;
