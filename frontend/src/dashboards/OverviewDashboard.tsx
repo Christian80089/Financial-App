@@ -1632,9 +1632,9 @@ export default function OverviewDashboard({
         </p>
         <div className="confronto-mesi">
           <Select
-            label="Mese di riferimento"
+            ariaLabel="Mese di riferimento"
             value={meseConfronto}
-            onChange={(v) => setMeseConfronto(v)}
+            onChange={(v) => setMeseConfronto(String(v))}
             options={mom.mesi.map((k) => ({ value: k, label: monthLabel(k) }))}
           />
           <button
@@ -1693,7 +1693,7 @@ export default function OverviewDashboard({
               {(['fonte', 'categoria'] as ('fonte' | 'categoria')[]).map((g) => (
                 <Chip
                   key={g}
-                  selected={confrontoRaggruppa === g}
+                  active={confrontoRaggruppa === g}
                   onClick={() => setConfrontoRaggruppa(g)}
                 >
                   {g === 'fonte' ? 'Fonte' : 'Categoria'}
@@ -1750,7 +1750,7 @@ export default function OverviewDashboard({
         <h3>Budget vs speso</h3>
         <div className="budget-picker">
           <Select
-            label="Anno"
+            ariaLabel="Anno"
             value={String(budgetAnno)}
             onChange={(v) => setBudgetAnno(Number(v))}
             options={Array.from({ length: 6 }, (_, i) => new Date().getFullYear() - i).map((y) => ({
@@ -1759,7 +1759,7 @@ export default function OverviewDashboard({
             }))}
           />
           <Select
-            label="Mese"
+            ariaLabel="Mese"
             value={String(budgetMese)}
             onChange={(v) => setBudgetMese(Number(v))}
             options={MESI.map((m, i) => ({ value: String(i + 1), label: m }))}
@@ -1817,7 +1817,7 @@ export default function OverviewDashboard({
           </h3>
           <div className="filter-group">
             {(['mese', 'trimestre', 'anno'] as ('mese' | 'trimestre' | 'anno')[]).map((g) => (
-              <Chip key={g} selected={gran === g} onClick={() => setGran(g)}>
+              <Chip key={g} active={gran === g} onClick={() => setGran(g)}>
                 {g === 'mese' ? 'Mese' : g === 'trimestre' ? 'Trimestre' : 'Anno'}
               </Chip>
             ))}
@@ -1831,7 +1831,7 @@ export default function OverviewDashboard({
           <h3>Per categoria</h3>
           <div className="filter-group">
             {(['uscite', 'entrate'] as ('uscite' | 'entrate')[]).map((m) => (
-              <Chip key={m} selected={catMode === m} onClick={() => setCatMode(m)}>
+              <Chip key={m} active={catMode === m} onClick={() => setCatMode(m)}>
                 {m === 'uscite' ? 'Uscite' : 'Entrate'}
               </Chip>
             ))}
@@ -2056,7 +2056,7 @@ export default function OverviewDashboard({
             Successiva →
           </button>
           <Select
-            label="Righe"
+            ariaLabel="Righe"
             value={String(pageSize)}
             onChange={(v) => {
               setPageSize(Number(v))
