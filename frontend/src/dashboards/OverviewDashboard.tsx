@@ -1481,18 +1481,19 @@ export default function OverviewDashboard({
       <section className="hero-grid">
         {mom && (
           <div className="kpi kpi-hero">
-            <span className="kpi-label">
-              {mom.isCorrente ? 'Spesa mese corrente' : `Spesa di ${monthLabel(mom.lastKey)}`}
+            <span
+              className="kpi-label"
+              title="Spesa (uscite) del mese corrente tra i documenti confermati; se il mese corrente non ha ancora dati, l'ultimo mese con dati"
+            >
+              Spesa {mom.isCorrente ? 'mese corrente' : `mese ${monthLabel(mom.lastKey)}`}
             </span>
-            <div className="kpi-value">
-              {mom.last.esiste ? eur(mom.last.uscite) : 'n.d.'}
-            </div>
-            <div className="kpi-sub">
-              <Delta d={mom.dPrev.uscite} />
-              <span className="hint">MoM</span>
-              <Delta d={mom.dYoy.uscite} />
-              <span className="hint">YoY</span>
-            </div>
+            <span className="kpi-value">{mom.last.esiste ? eur(mom.last.uscite) : 'n.d.'}</span>
+            <span className="kpi-sub">
+              vs mese prec.: <Delta d={mom.dPrev.uscite} />
+            </span>
+            <span className="kpi-sub">
+              vs anno prec.: <Delta d={mom.dYoy.uscite} />
+            </span>
           </div>
         )}
 
@@ -1551,19 +1552,24 @@ export default function OverviewDashboard({
           </div>
         )}
 
-        {topAumenti.length > 0 && (
-          <div className="kpi kpi-hero">
-            <span className="kpi-label">Top 3 aumenti</span>
-            <div className="kpi-sub">
-              {topAumenti.map((t) => (
-                <div key={t.cat} className="kpi-sub-row">
-                  <span className="hint">{t.precedente === null ? 'precedente n.d.' : `${t.cat}: ${eur(t.attuale)}`}</span>
-                  <Delta d={t.d} />
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
+        <div className="kpi kpi-hero">
+          <span
+            className="kpi-label"
+            title="Le tre categorie con la maggiore crescita della spesa rispetto al mese precedente (livello documento)"
+          >
+            Top 3 aumenti (vs mese prec.)
+          </span>
+          {topAumenti.length === 0 ? (
+            <span className="kpi-value kpi-value-sm">Nessun aumento</span>
+          ) : (
+            topAumenti.map((t) => (
+              <span className="kpi-sub" key={t.cat}>
+                <b>{t.cat}</b>: {t.precedente !== null ? eur(t.precedente) : 'n.d.'} → {eur(t.attuale)}{' '}
+                <Delta d={t.d} />
+              </span>
+            ))
+          )}
+        </div>
 
         {alertList.length > 0 && (
           <div className="kpi kpi-hero">
