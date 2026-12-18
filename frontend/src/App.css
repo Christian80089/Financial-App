@@ -1413,6 +1413,37 @@ select:focus-visible {
   font-weight: 600;
 }
 
+/* --- Testo secondario generico: già stilizzato dentro .card h3 (.card h3
+   .hint sopra); questa regola copre gli usi standalone (label MoM/YoY nei
+   KPI hero, frecce → nei filtri, note dei form) che altrimenti restano neri --- */
+.hint {
+  color: #6b7280;
+  font-size: 0.85rem;
+}
+
+/* Riga "mese di riferimento + toggle periodi custom" del Confronto periodi */
+.confronto-mesi {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 4px 0 12px;
+}
+
+/* Riga di un top aumento: categoria a sinistra, delta a destra */
+.kpi-sub-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+}
+
+/* Bottone "Apri coda di revisione" dentro la card hero */
+.hero-btn {
+  margin-top: 2px;
+}
+
 /* Delta MoM/YoY: freccia + segno + Δ€ + Δ%; colore coerente ma non unico
    canale informativo (aumento rosso, diminuzione verde, neutro grigio) */
 .delta-bad {

@@ -1370,36 +1370,36 @@ export default function OverviewDashboard({
 
   if (error)
     return (
-      <main className="content">
+      <div className="app">
         <div className="topbar">
           <div>
             <h1>📈 Overview Entrate e Uscite</h1>
-            <p className="hint">caricamento dati fallito</p>
+            <p className="subtitle">caricamento dati fallito</p>
           </div>
         </div>
         <div className="etl-msg etl-err">⚠️ {error}</div>
-      </main>
+      </div>
     )
 
   if (loading)
     return (
-      <main className="content">
+      <div className="app">
         <div className="topbar">
           <div>
             <h1>📈 Overview Entrate e Uscite</h1>
-            <p className="hint">caricamento…</p>
+            <p className="subtitle">caricamento…</p>
           </div>
         </div>
         <div className="loading">Caricamento overview da Unity Catalog…</div>
-      </main>
+      </div>
     )
 
   return (
-    <>
+    <div className="app">
       <div className="topbar">
         <div>
           <h1>📈 Overview Entrate e Uscite</h1>
-          <p className="hint">
+          <p className="subtitle">
             {filtered.length} righe · {periodoRange ? `${dateFmt(periodoRange.da)} — ${dateFmt(periodoRange.a)}` : 'n.d.'}
           </p>
         </div>
@@ -1411,7 +1411,7 @@ export default function OverviewDashboard({
           {anni.map((a) => (
             <button
               key={a}
-              className={`chip${selAnni.includes(a) ? ' sel' : ''}`}
+              className={`chip${selAnni.includes(a) ? ' chip-active' : ''}`}
               onClick={() => toggleAnno(a)}
             >
               {a}
@@ -1419,7 +1419,7 @@ export default function OverviewDashboard({
           ))}
           {selAnni.length > 0 && (
             <button
-              className="chip chip-clear"
+              className="clear"
               onClick={() => {
                 setSelAnni([])
                 setPage(1)
@@ -1440,7 +1440,7 @@ export default function OverviewDashboard({
           ).map(([v, label]) => (
             <button
               key={v}
-              className={`chip${selTipo === v ? ' sel' : ''}`}
+              className={`chip${selTipo === v ? ' chip-active' : ''}`}
               onClick={() => {
                 setSelTipo(v)
                 setPage(1)
@@ -1455,7 +1455,7 @@ export default function OverviewDashboard({
           {categorieTutte.map((c) => (
             <button
               key={c}
-              className={`chip${selCat.includes(c) ? ' sel' : ''}`}
+              className={`chip${selCat.includes(c) ? ' chip-active' : ''}`}
               style={{ borderColor: catColorOf(c) }}
               onClick={() => toggleCat(c)}
             >
@@ -1464,7 +1464,7 @@ export default function OverviewDashboard({
           ))}
           {selCat.length > 0 && (
             <button
-              className="chip chip-clear"
+              className="clear"
               onClick={() => {
                 setSelCat([])
                 setPage(1)
@@ -1480,11 +1480,11 @@ export default function OverviewDashboard({
       {/* --- top aumenti, alert aperti, stato elaborazione PDF --- */}
       <section className="hero-grid">
         {mom && (
-          <div className="kpi-hero">
-            <span className="hint">
+          <div className="kpi kpi-hero">
+            <span className="kpi-label">
               {mom.isCorrente ? 'Spesa mese corrente' : `Spesa di ${monthLabel(mom.lastKey)}`}
             </span>
-            <div className="kpi-val">
+            <div className="kpi-value">
               {mom.last.esiste ? eur(mom.last.uscite) : 'n.d.'}
             </div>
             <div className="kpi-sub">
@@ -1498,13 +1498,13 @@ export default function OverviewDashboard({
 
         {scadenze?.prossima && (
           <div
-            className="kpi-click"
+            className="kpi kpi-hero kpi-click"
             title="Clic per aprire la dashboard della fonte"
             onClick={() => onNavigate(scadenze.prossima!.fonte as Tipo)}
           >
-            <span className="hint">Prossima scadenza</span>
+            <span className="kpi-label">Prossima scadenza</span>
             <div
-              className="kpi-val"
+              className="kpi-value"
               style={(scadenze.giorniProssima ?? 0) < 0 ? { color: '#d63d5e' } : undefined}
             >
               {scadenze.prossima.fornitore || scadenze.prossima.fonte} ·{' '}
@@ -1520,12 +1520,12 @@ export default function OverviewDashboard({
 
         {scadenze && (
           <div
-            className="kpi-click"
+            className="kpi kpi-hero kpi-click"
             title="Clic per l'elenco dei documenti da pagare e scaduti"
             onClick={() => setScadenzeOpen(true)}
           >
-            <span className="hint">Da pagare / scadute</span>
-            <div className="kpi-val">{eur(scadenze.totDaPagare)}</div>
+            <span className="kpi-label">Da pagare / scadute</span>
+            <div className="kpi-value">{eur(scadenze.totDaPagare)}</div>
             <div className="kpi-sub">
               {scadenze.future.length} da pagare ·{' '}
               {scadenze.scadute.length > 0 ? (
@@ -1544,8 +1544,8 @@ export default function OverviewDashboard({
         )}
 
         {topAumenti.length > 0 && (
-          <div className="kpi-hero">
-            <span className="hint">Top 3 aumenti</span>
+          <div className="kpi kpi-hero">
+            <span className="kpi-label">Top 3 aumenti</span>
             <div className="kpi-sub">
               {topAumenti.map((t) => (
                 <div key={t.cat} className="kpi-sub-row">
@@ -1558,8 +1558,8 @@ export default function OverviewDashboard({
         )}
 
         {alertList.length > 0 && (
-          <div className="kpi-hero kpi-alert">
-            <span className="hint">Alert aperti</span>
+          <div className="kpi kpi-hero kpi-hero-bad">
+            <span className="kpi-label">Alert aperti</span>
             <div className="kpi-sub">
               {alertList.slice(0, 6).map((a, i) => (
                 <button
@@ -1575,8 +1575,8 @@ export default function OverviewDashboard({
           </div>
         )}
 
-        <div className="kpi-hero">
-          <span className="hint">Stato elaborazione documenti</span>
+        <div className="kpi kpi-hero">
+          <span className="kpi-label">Stato elaborazione documenti</span>
           <div className="kpi-sub">
             <span>
               {(daRevisionare ?? 0) > 0 && (
@@ -1603,23 +1603,23 @@ export default function OverviewDashboard({
       )}
 
       <section className="kpis">
-        <div>
-          <span className="hint">Entrate totali</span>
-          <div className="kpi-val">{eur(kpis.entrate)}</div>
+        <div className="kpi">
+          <span className="kpi-label">Entrate totali</span>
+          <div className="kpi-value">{eur(kpis.entrate)}</div>
         </div>
-        <div>
-          <span className="hint">Uscite totali</span>
-          <div className="kpi-val">{eur(kpis.uscite)}</div>
+        <div className="kpi">
+          <span className="kpi-label">Uscite totali</span>
+          <div className="kpi-value">{eur(kpis.uscite)}</div>
         </div>
-        <div>
-          <span className="hint">Netto</span>
-          <div className="kpi-val" style={{ color: kpis.netto >= 0 ? '#2e9e5b' : '#d63d5e' }}>
+        <div className="kpi">
+          <span className="kpi-label">Netto</span>
+          <div className="kpi-value" style={{ color: kpis.netto >= 0 ? '#2e9e5b' : '#d63d5e' }}>
             {eur(kpis.netto)}
           </div>
         </div>
-        <div>
-          <span className="hint">Anni</span>
-          <div className="kpi-val">{kpiAnniLabel}</div>
+        <div className="kpi">
+          <span className="kpi-label">Anni</span>
+          <div className="kpi-value">{kpiAnniLabel}</div>
         </div>
       </section>
 
@@ -1822,7 +1822,7 @@ export default function OverviewDashboard({
               </Chip>
             ))}
           </div>
-          <div className="chart">
+          <div className="chart-container">
             <Bar data={trendData as ChartData<'bar'>} options={trendOptions as ChartOptions<'bar'>} />
           </div>
         </div>
@@ -1837,17 +1837,17 @@ export default function OverviewDashboard({
             ))}
           </div>
           {catTop.length > 0 ? (
-            <div className="chart">
+            <div className="chart-container">
               <Doughnut data={catData as ChartData<'doughnut'>} options={catOptions as ChartOptions<'doughnut'>} />
             </div>
           ) : (
-            <div className="hint">Nessun dato</div>
+            <div className="empty">Nessun dato</div>
           )}
         </div>
 
         <div className="card">
           <h3>Andamento</h3>
-          <div className="chart">
+          <div className="chart-container">
             <Line data={lineData as ChartData<'line'>} options={lineOptions as ChartOptions<'line'>} />
           </div>
         </div>
@@ -2074,10 +2074,10 @@ export default function OverviewDashboard({
         </div>
       </section>
 
-      <p className="hint footer">
+      <p className="footer">
         Fonte: Unity Catalog — workspace.cur.vw_overview_entrate_uscite
         {data?.generated_at ? ` · generato il ${dateFmt(data.generated_at)}` : ''}
       </p>
-    </>
+    </div>
   )
 }
