@@ -643,6 +643,18 @@ body {
   border-left: none;
 }
 
+/* Gruppo "Azioni": sta in un div fuori dal <nav> flex della sidebar, quindi
+   il toggle non eredita lo stretch a piena larghezza degli altri nav-item. */
+.nav-group {
+  display: flex;
+  flex-direction: column;
+  margin-top: 6px;
+}
+
+.nav-group-toggle {
+  width: 100%;
+}
+
 /* --- Profilo: form moderno --- */
 .profilo-hero {
   display: flex;
@@ -1421,13 +1433,20 @@ select:focus-visible {
   font-size: 0.85rem;
 }
 
-/* Riga "mese di riferimento + toggle periodi custom" del Confronto periodi */
+/* Riga "mese di riferimento + toggle periodi custom" del Confronto periodi:
+   il Select non deve allargarsi a tutta la riga (.select ha width 100%),
+   altrimenti il bottone Periodi custom va a capo da solo. */
 .confronto-mesi {
   display: flex;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
   margin: 4px 0 12px;
+}
+
+.confronto-mesi .select {
+  flex: 0 1 240px;
+  min-width: 160px;
 }
 
 /* Riga di un top aumento: categoria a sinistra, delta a destra */
@@ -1673,10 +1692,13 @@ select:focus-visible {
   text-align: right;
 }
 
-/* Confronto periodi: la tabella scorre sempre DENTRO la card */
+/* Confronto periodi: la tabella scorre sempre DENTRO la card grazie al suo
+   .table-wrapper (overflow-x auto); la card stessa resta overflow visible,
+   altrimenti il menu a tendina del Select "mese di riferimento"
+   (posizionato assoluto, z-index 60) viene tagliato al bordo inferiore. */
 .confronto-card {
   min-width: 0;
-  overflow: hidden;
+  overflow: visible;
   margin-bottom: 20px;
 }
 
