@@ -1,8 +1,14 @@
 # CI di financial-app: lint + test backend, test/build frontend, build Docker.
-# Il repository NON ha ancora package-lock.json committato (npm non è eseguibile
-# sul compute Databricks dove si sviluppa): il job frontend lo genera a ogni run
-# e lo carica come artifact. Per renderlo definitivo: scaricare l'artifact una
-# volta, committarlo e sostituire `npm install` con `npm ci` (build riproducibile).
+#
+# Lockfile: npm non è eseguibile sul compute Databricks dove si sviluppa, quindi
+# è la CI a generare e COMMITTARE package-lock.json su master (run di push);
+# dalle run successive `npm ci` qui e nel Dockerfile costruisce sempre lo stesso
+# albero di dipendenze (build riproducibili, npm audit affidabile).
+#
+# Lint frontend: gli ERRORI eslint bloccano la CI (incluse le regressioni di
+# react-hooks/rules-of-hooks). I WARNING hanno un budget ratchet nel file
+# .github/eslint-warnings-baseline: la CI va in rosso se aumentano, e la
+# baseline scende da sola a ogni miglioramento (non risale mai).
 name: CI
 
 on:
@@ -27,23 +33,59 @@ jobs:
         run: pytest -v
 
   frontend:
-    name: Frontend (KPI + tsc + vite + lockfile)
+    name: Frontend (KPI + tsc + vite + lint + lockfile)
     runs-on: ubuntu-latest
+    # Serve per il push automatico di package-lock.json e della baseline lint.
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 20
-      - run: npm install
+      # npm ci = installazione esatta del lockfile committato (riproducibile);
+      # fallback a npm install solo se il lockfile manca ancora o è fuori sync
+      # con package.json (in quel caso lo step di commit lo rigenera e ricommetta).
+      - name: Installa dipendenze (npm ci se c'è il lockfile)
+        run: |
+          if [ -f package-lock.json ]; then npm ci || npm install; else npm install; fi
       - name: Test KPI (logica pura, 34 criteri di accettazione)
         run: npm run test:kpi
       - name: Build frontend (tsc --noEmit + vite build)
         run: npm run build
-      - name: Lint frontend (eslint — non bloccante finché App.tsx non è ripulito)
+      # Errori ESLint = CI rossa. Le regressioni degli hook (rules-of-hooks)
+      # sono error-level: bloccano subito la pipeline.
+      - name: Lint frontend (errori bloccanti)
         run: npx eslint frontend/src
-        continue-on-error: true
-      - name: Genera package-lock.json (da committare una volta)
-        run: npm install --package-lock-only
+      # Ratchet dei warning: non possono accumularsi. La baseline è un numero
+      # in .github/eslint-warnings-baseline; se i warning calano la CI la
+      # aggiorna (e la ricommetta), se salgono la run fallisce.
+      - name: Lint frontend — budget warning (ratchet)
+        run: |
+          npx eslint frontend/src -f json -o eslint-report.json || true
+          NEW=$(node -e "const r=require('./eslint-report.json');console.log(r.reduce((a,f)=>a+f.warningCount,0))")
+          OLD=$(cat .github/eslint-warnings-baseline 2>/dev/null || echo 999999)
+          echo "Warning ESLint: $NEW (baseline: $OLD)"
+          if [ "$NEW" -gt "$OLD" ]; then
+            echo "::error::I warning ESLint sono aumentati ($OLD -> $NEW): sistemali prima di mergiare"
+            exit 1
+          fi
+          echo "$NEW" > .github/eslint-warnings-baseline
+      # Lockfile + baseline: generati/aggiornati qui e committati su master.
+      # [skip ci] + GITHUB_TOKEN non innescano run a catena.
+      - name: Committa lockfile e baseline lint (solo push su master)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+        run: |
+          npm install --package-lock-only
+          if [ -n "$(git status --porcelain package-lock.json .github/eslint-warnings-baseline)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add package-lock.json .github/eslint-warnings-baseline
+            git commit -m "chore: package-lock.json e budget lint aggiornati dalla CI [skip ci]"
+            git push || echo "::warning::push del lockfile fallito (branch protetta?): riproverà alla prossima run"
+          else
+            echo "lockfile e baseline già aggiornati"
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: package-lock

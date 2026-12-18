@@ -1431,188 +1431,7 @@ async def get_refresh_quota(request: Request):
         "finestra_sec": MANUAL_REFRESH_WINDOW,
     }
 
-# --- ETL dal frontend: run del job Framework (01→02→03; il 03 salta via taskValues se il 02 non ha nuovi documenti) ---
-# Il job "Framework ETL finanze" concatena i task 01→02→03 della folder Framework
-# (il 03 ricrea la view solo se ne cambia la definizione; se il 02 non ha
-# processato nuovi documenti, il 03 esce subito via segnale skipExecution);
-# le fonti da processare sono un parametro del run. I PDF arrivano dalle
-# cartelle Google Drive del config cliente.
-ETL_JOB_ID = int(os.environ.get("ETL_JOB_ID", "854037408981558"))
 
-# Snapshot pre-run delle raw delle fonti avviate (n. documenti + ultimo
-# ingested_at): a fine run il confronto dice a quali fonti sono arrivati
-# davvero nuovi dati, e solo quelle vengono rifrescate.
-_ETL_RUN_SNAPSHOTS: dict[int, dict[str, list[int | str] | None]] = {}
-_ETL_RUN_CTX: dict[int, dict[str, Any]] = {}
-_ETL_RUN_NEW_DATA: dict[int, list[str]] = {}
-
-
-def _fonte_fingerprint(fonte: str, ctx: dict[str, Any]) -> list[int | str] | None:
-    """Fingerprint della raw di una fonte del cliente: n. doc + ultimo
-    ingested_at. Lista (non tuple): il confronto resta corretto anche dopo
-    il roundtrip JSON dello snapshot su Redis."""
-    raw_table = (ctx["fonti"].get(fonte) or {}).get("raw_table")
-    if not raw_table:
-        return None
-    try:
-        rows = run_query(
-            f"SELECT COUNT(*) AS n, "
-            f"CAST(COALESCE(MAX(ingested_at), TIMESTAMP '1970-01-01') AS STRING) AS ultimo "
-            f"FROM {ctx['catalog']}.raw.{raw_table}"
-        )
-        if not rows:
-            return None
-        r = rows[0]
-        return [int(r["n"]), str(r["ultimo"])]
-    except Exception:
-        logger.warning("Fingerprint non calcolabile per la fonte '%s'", fonte, exc_info=True)
-        return None
-
-
-def _enum_val(v):
-    return getattr(v, "value", v)
-
-
-@app.post("/api/etl/runs")
-def start_etl_run(request: Request, payload: dict[str, Any]):
-    """Lancia il job 'Framework ETL finanze' (01→02→03) sulle fonti scelte."""
-    ctx = _ctx_cliente(request)
-    # Rate limit: 3 lanci ogni 15 minuti per cliente (oltre al limite
-    # documenti/mese del piano), per non martellare il job Databricks.
-    attesa = _rate_limit(f"etl:{ctx['cliente_id']}", 3, 15 * 60)
-    if attesa:
-        raise HTTPException(
-            status_code=429,
-            detail=f"troppi lanci ETL: riprovare tra {attesa} secondi",
-        )
-    fonti = payload.get("fonti") or []
-    if not isinstance(fonti, list) or not fonti:
-        raise HTTPException(status_code=400, detail="specificare almeno una fonte in 'fonti'")
-    attive = set(ctx["fonti"])
-    non_attive = [f for f in fonti if f not in attive]
-    if non_attive:
-        raise HTTPException(status_code=400, detail=f"fonti non attive: {', '.join(non_attive)}")
-    piano = ctx.get("piano") or {}
-    max_documenti = piano.get("max_documenti_mese")
-    if max_documenti is not None:
-        raw_parts = [
-            f"SELECT content_hash, ingested_at FROM {ctx['catalog']}.raw.{cfg['raw_table']}"
-            for cfg in ctx["fonti"].values()
-            if cfg.get("raw_table")
-        ]
-        if raw_parts:
-            docs_sql = "\nUNION ALL\n".join(raw_parts)
-            n_documenti = run_query(
-                f"WITH docs AS ({docs_sql}) "
-                f"SELECT COUNT(DISTINCT content_hash) AS n FROM docs "
-                f"WHERE ingested_at >= DATE_TRUNC('month', current_date())"
-            )[0]["n"]
-            if n_documenti >= int(max_documenti):
-                raise HTTPException(
-                    status_code=429,
-                    detail=f"il piano '{piano['piano_id']}' consente {max_documenti} documenti unici al mese; il cliente ne ha già {n_documenti}",
-                )
-    # Snapshot del contenuto attuale delle raw: preso PRIMA del lancio per non
-    # perdere scritture del job (che impiega minuti a raggiungere il warehouse).
-    snap: dict[str, tuple[int, str] | None] = {}
-    for fonte in fonti:
-        snap[fonte] = _fonte_fingerprint(fonte, ctx)
-    try:
-        resp = get_client().jobs.run_now(
-            job_id=ETL_JOB_ID,
-            job_parameters={"catalog": ctx["catalog"], "fonti": ",".join(fonti)},
-        )
-    except Exception as exc:
-        raise _internal_error(f"Errore lancio job ETL {ETL_JOB_ID}", exc)
-    _ETL_RUN_SNAPSHOTS[resp.run_id] = snap
-    _ETL_RUN_CTX[resp.run_id] = ctx
-    _ETL_RUN_NEW_DATA.pop(resp.run_id, None)
-    # Con Redis lo stato del run (ownership ctx + snapshot) è condiviso tra
-    # repliche e sopravvive ai riavvii del processo (TTL 24h).
-    redis_store.etl_save(resp.run_id, ctx, snap)
-    logger.info("Job ETL %s lanciato (fonti: %s) → run %s", ETL_JOB_ID, ",".join(fonti), resp.run_id)
-    _audit(
-        _request_user(request), "etl_run", ctx["cliente_id"],
-        dettaglio=f"job={ETL_JOB_ID} run={resp.run_id} fonti={','.join(fonti)}",
-        ip=_client_ip(request),
-    )
-    return {"run_id": resp.run_id}
-
-
-_TASK_LABELS = {
-    "01_estrazione_raw": "01 · Estrazione",
-    "02_trasformazione_cur": "02 · Trasformazione",
-    "03_views_overview": "03 · View overview",
-}
-
-
-@app.get("/api/etl/runs/{run_id}")
-def get_etl_run(run_id: int, request: Request):
-    """Stato di un run del job ETL: fasi (notebook), progresso e stato complessivo.
-
-    Ownership: il run deve essere stato lanciato dall'app (POST
-    /api/etl/runs) PER IL CLIENTE dell'identità autenticata. Run di altri
-    clienti o run avviati fuori dall'app rispondono 404, senza rivelare
-    nemmeno la loro esistenza (e senza toccarne le cache).
-    """
-    ctx = _ctx_cliente(request)
-    ctx_run = redis_store.etl_ctx(run_id) or _ETL_RUN_CTX.get(run_id)
-    if ctx_run is None or ctx_run.get("cliente_id") != ctx["cliente_id"]:
-        raise HTTPException(status_code=404, detail=f"run non trovato: {run_id}")
-    try:
-        run = get_client().jobs.get_run(run_id=run_id)
-    except Exception as exc:
-        raise _internal_error(f"Errore lettura run {run_id}", exc)
-    tasks = []
-    n_done = 0
-    for t in sorted(run.tasks or [], key=lambda x: x.task_key):
-        st = _enum_val(t.state.result_state) if (t.state and t.state.result_state) else (
-            _enum_val(t.state.life_cycle_state) if (t.state and t.state.life_cycle_state) else "PENDING"
-        )
-        tasks.append({
-            "task_key": t.task_key,
-            "label": _TASK_LABELS.get(t.task_key, t.task_key),
-            "state": st,
-        })
-        if st == "SUCCESS":
-            n_done += 1
-    life_cycle = _enum_val(run.state.life_cycle_state) if (run.state and run.state.life_cycle_state) else ""
-    result_state = _enum_val(run.state.result_state) if (run.state and run.state.result_state) else None
-    # Run riuscito: confronta le raw con lo snapshot pre-run e restituisce le
-    # fonti con nuovi dati (memoizzato: una sola lettura per run). Le cache dei
-    # dati di quelle fonti (e dell'overview, che le aggrega) vengono invalidate,
-    # così le pagine colpite rileggono i dati nuovi senza refresh manuale né
-    # consumo di quota.
-    new_data: list[str] | None = None
-    snap = redis_store.etl_snap(run_id) or _ETL_RUN_SNAPSHOTS.get(run_id)
-    if result_state == "SUCCESS" and snap is not None:
-        new_data = redis_store.etl_newdata_get(run_id)
-        if new_data is None:
-            new_data = _ETL_RUN_NEW_DATA.get(run_id)
-        if new_data is None:
-            cliente = ctx_run.get("cliente_id", "sconosciuto")
-            new_data = [
-                fonte
-                for fonte, prima in snap.items()
-                if prima is not None and ctx_run and _fonte_fingerprint(fonte, ctx_run) != prima
-            ]
-            _ETL_RUN_NEW_DATA[run_id] = new_data
-            redis_store.etl_newdata_set(run_id, new_data)
-            for fonte in new_data:
-                _bollette_cache.pop(f"{cliente}:{fonte}", None)
-            if new_data:
-                _bollette_cache.pop(f"{cliente}:overview", None)
-                _invalidate_analisi(cliente)
-                _api_cache_invalidate(cliente, "revisione", "scadenze")
-            logger.info("Run %s completato: nuovi dati in [%s]", run_id, ", ".join(new_data) or "nessuna fonte")
-    return {
-        "run_id": run_id,
-        "state": result_state or life_cycle or "UNKNOWN",
-        "running": life_cycle not in ("TERMINATED", "SKIPPED"),
-        "progress": round(100 * n_done / len(tasks)) if tasks else 0,
-        "tasks": tasks,
-        "new_data": new_data,
-    }
 
 
 # --- Coda di revisione documenti estratti (conferma BLOCCANTE dal 10/12/2026) ---
@@ -3259,177 +3078,7 @@ def session_info(request: Request):
     return {"utente": user, "impersonato": impersonato}
 
 
-# --- Profilo personale (self-service per l'utente autenticato) ---
-@app.get("/api/profilo")
-def profilo(request: Request):
-    """Dati del proprio account: identità, cliente, abbonamento e stato
-    dell'accesso esterno. Non richiede abbonamento attivo (visualizzazione)."""
-    user = _request_user(request)
-    if not user or user == "anonimo":
-        raise HTTPException(status_code=403, detail="utenza non associata a un cliente")
-    try:
-        righe = run_query(
-            f"SELECT cu.identita, cu.cliente_id, c.nome AS cliente_nome, "
-            f"c.stato AS cliente_stato, "
-            f"c.nome_persona, c.cognome, c.email_personale, "
-            f"c.telefono, c.indirizzo, "
-            f"(cu.password_hash IS NOT NULL) AS accesso_esterno, "
-            f"a.piano_id, CAST(a.valido_dal AS STRING) AS valido_dal, "
-            f"CAST(a.valido_al AS STRING) AS valido_al, a.stato AS stato_abb "
-            f"FROM {CONFIG_SCHEMA}.clienti_utenti cu "
-            f"LEFT JOIN {CONFIG_SCHEMA}.clienti c ON c.cliente_id = cu.cliente_id "
-            f"LEFT JOIN {CONFIG_SCHEMA}.abbonamenti a "
-            f"  ON a.cliente_id = cu.cliente_id AND a.stato = 'attivo' "
-            f"  AND current_date() BETWEEN a.valido_dal AND a.valido_al "
-            f"WHERE LOWER(cu.identita) = '{_esc_sql(user)}'"
-        )
-    except Exception as exc:
-        raise _internal_error("Errore lettura profilo", exc)
-    if not righe:
-        raise HTTPException(status_code=404, detail="utenza non trovata")
-    r = righe[0]
-    return {
-        "utente": user,
-        "cliente_id": r.get("cliente_id"),
-        "cliente_nome": r.get("cliente_nome"),
-        "cliente_stato": r.get("cliente_stato"),
-        "nome_persona": r.get("nome_persona"),
-        "cognome": r.get("cognome"),
-        "email_personale": r.get("email_personale"),
-        "telefono": r.get("telefono"),
-        "indirizzo": r.get("indirizzo"),
-        "accesso_esterno": bool(r.get("accesso_esterno")),
-        "piano_id": r.get("piano_id"),
-        "valido_dal": r.get("valido_dal"),
-        "valido_al": r.get("valido_al"),
-        "stato_abb": r.get("stato_abb"),
-        "user_auth": APP_USER_AUTH,
-    }
 
-
-@app.post("/api/profilo/password")
-def profilo_password(request: Request, payload: dict[str, Any]):
-    """Cambia la PROPRIA password di accesso esterno. Se una password esiste
-    già, quella attuale è obbligatoria (verifica PBKDF2); se non esiste è il
-    primo imposito (es. da piattaforma, per abilitare l'accesso esterno).
-    Al cambio: cache identità forzata, sessioni/impersonazioni dell'utente
-    invalidate; la sessione corrente viene riemessa col nuovo fingerprint."""
-    user = _request_user(request)
-    if not user or user == "anonimo":
-        raise HTTPException(status_code=403, detail="utenza non associata a un cliente")
-    # Rate limit: 5 cambi password all'ora per utente (brute force della
-    # password attuale tramite questo endpoint).
-    attesa = _rate_limit(f"pwd:{user}", 5, 3600)
-    if attesa:
-        raise HTTPException(
-            status_code=429,
-            detail=f"troppi tentativi: riprovare tra {attesa} secondi",
-        )
-    attuale = str(payload.get("password_attuale") or "")
-    nuova = str(payload.get("password_nuova") or "")
-    if len(nuova) < 8:
-        raise HTTPException(
-            status_code=400, detail="nuova password troppo corta: minimo 8 caratteri"
-        )
-    if len(nuova) > 128:
-        raise HTTPException(status_code=400, detail="nuova password troppo lunga")
-    try:
-        righe = run_query(
-            f"SELECT identita, password_hash, bloccato_at "
-            f"FROM {CONFIG_SCHEMA}.clienti_utenti "
-            f"WHERE LOWER(identita) = '{_esc_sql(user)}'"
-        )
-    except Exception as exc:
-        raise _internal_error("Errore lettura profilo", exc)
-    if not righe:
-        raise HTTPException(status_code=404, detail="utenza non trovata")
-    if righe[0].get("bloccato_at"):
-        raise HTTPException(
-            status_code=403, detail="account sospeso dall'amministrazione"
-        )
-    stored = righe[0].get("password_hash")
-    if stored and not _verify_password(attuale, stored):
-        time.sleep(0.3)  # freno ai tentativi (oltre al costo PBKDF2)
-        logger.warning("Cambio password profilo fallito (attuale errata): '%s'", user)
-        raise HTTPException(status_code=401, detail="password attuale non corretta")
-    h = _hash_password(nuova)
-    try:
-        run_query(
-            f"UPDATE {CONFIG_SCHEMA}.clienti_utenti "
-            f"SET password_hash = '{_esc_sql(h)}' "
-            f"WHERE LOWER(identita) = '{_esc_sql(user)}'"
-        )
-    except Exception as exc:
-        raise _internal_error("Errore aggiornamento password", exc)
-    # cache identità forzata al refill; le sessioni/impersonazioni legate al
-    # vecchio hash muoiono da sole (fingerprint cambiato)
-    _user_cache["ts"] = 0.0
-    logger.info("Password profilo aggiornata: utente '%s'", user)
-    _audit(user, "password_cambiata", ip=_client_ip(request))
-    resp = JSONResponse({"ok": True, "utente": user})
-    # in modalità login: riemette la sessione corrente col nuovo fingerprint,
-    # così l'utente resta connesso (le ALTRRE sessioni cadono)
-    if APP_USER_AUTH:
-        resp.set_cookie(
-            _SESSION_COOKIE,
-            _session_token(user, _hash_fingerprint(h)),
-            max_age=_SESSION_TTL,
-            httponly=True,
-            samesite="lax",
-            secure=_is_secure_request(request),
-            path="/",
-        )
-    return resp
-
-
-@app.post("/api/profilo/contatti")
-def profilo_contatti(request: Request, payload: dict[str, Any]):
-    """Aggiorna i dati personali del PROPRIO cliente: nome, cognome, email
-    personale, telefono, indirizzo di residenza. Campo vuoto = cancella il
-    valore (NULL). Ogni modifica è tracciata su clienti (aggiornato_at/da)."""
-    user = _request_user(request)
-    if not user or user == "anonimo":
-        raise HTTPException(status_code=403, detail="utenza non associata a un cliente")
-    campi = ("nome_persona", "cognome", "email_personale", "telefono", "indirizzo")
-    valori: dict[str, str] = {}
-    for campo in campi:
-        v = str(payload.get(campo) or "").strip()
-        if len(v) > 160:
-            raise HTTPException(
-                status_code=400, detail=f"{campo}: valore troppo lungo (max 160)"
-            )
-        valori[campo] = v
-    try:
-        righe = run_query(
-            f"SELECT cliente_id, bloccato_at FROM {CONFIG_SCHEMA}.clienti_utenti "
-            f"WHERE LOWER(identita) = '{_esc_sql(user)}'"
-        )
-    except Exception as exc:
-        raise _internal_error("Errore lettura profilo", exc)
-    if not righe:
-        raise HTTPException(status_code=404, detail="utenza non trovata")
-    if righe[0].get("bloccato_at"):
-        raise HTTPException(
-            status_code=403, detail="account sospeso dall'amministrazione"
-        )
-    cliente_id = righe[0]["cliente_id"]
-    sets = ", ".join(
-        f"{c} = NULLIF('{_esc_sql(v)}', '')" for c, v in valori.items()
-    )
-    try:
-        run_query(
-            f"UPDATE {CONFIG_SCHEMA}.clienti "
-            f"SET {sets}, aggiornato_at = current_timestamp(), "
-            f"aggiornato_da = '{_esc_sql(user)}' "
-            f"WHERE cliente_id = '{_esc_sql(cliente_id)}'"
-        )
-    except Exception as exc:
-        raise _internal_error("Errore aggiornamento dati personali", exc)
-    logger.info(
-        "Dati personali aggiornati: utente '%s' cliente '%s'", user, cliente_id
-    )
-    _audit(user, "contatti_aggiornati", cliente_id, ip=_client_ip(request))
-    return {"ok": True, "cliente_id": cliente_id, **valori}
 
 
 # --- Stato abbonamento (popup di blocco se scaduto) ---
@@ -3546,12 +3195,16 @@ try:
     from .routers import previsioni as _previsioni_mod
     from .routers import budget as _budget_consumo_mod
     from .routers import obiettivi as _obiettivi_mod
+    from .routers import etl as _etl_mod
+    from .routers import profilo as _profilo_mod
 except ImportError:
     from routers.export import router as _export_router  # import come modulo top-level
     from routers import confronto as _confronto_mod
     from routers import previsioni as _previsioni_mod
     from routers import budget as _budget_consumo_mod
     from routers import obiettivi as _obiettivi_mod
+    from routers import etl as _etl_mod
+    from routers import profilo as _profilo_mod
 
 # I router delle analisi finanziarie (confronto, previsioni, budget
 # consuntivo, obiettivi) riusano ctx/filtri/cache/quota che vivono in
@@ -3622,11 +3275,44 @@ def _invalidate_analisi(cliente_id: str) -> None:
     _obiettivi_mod.invalidate(cliente_id)
 
 
+# Profilo ed ETL: split per dominio (stesso pattern bind() degli altri
+# router). Il bind dell'ETL riceve anche _invalidate_analisi, definita sopra.
+_profilo_mod.bind(
+    request_user=_request_user,
+    esc_sql=_esc_sql,
+    audit=_audit,
+    client_ip=_client_ip,
+    rate_limit=_rate_limit,
+    verify_password=_verify_password,
+    hash_password=_hash_password,
+    session_token=_session_token,
+    hash_fingerprint=_hash_fingerprint,
+    is_secure_request=_is_secure_request,
+    user_cache=_user_cache,
+    config_schema=CONFIG_SCHEMA,
+    app_user_auth=APP_USER_AUTH,
+    session_cookie=_SESSION_COOKIE,
+    session_ttl=_SESSION_TTL,
+)
+_etl_mod.bind(
+    ctx_cliente=_ctx_cliente,
+    rate_limit=_rate_limit,
+    audit=_audit,
+    client_ip=_client_ip,
+    request_user=_request_user,
+    bollette_cache=_bollette_cache,
+    invalidate_analisi=_invalidate_analisi,
+    api_cache_invalidate=_api_cache_invalidate,
+)
+
+
 app.include_router(_export_router)
 app.include_router(_confronto_mod.router)
 app.include_router(_previsioni_mod.router)
 app.include_router(_budget_consumo_mod.router)
 app.include_router(_obiettivi_mod.router)
+app.include_router(_etl_mod.router)
+app.include_router(_profilo_mod.router)
 
 # --- Static Files Setup ---
 static_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")

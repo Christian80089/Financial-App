@@ -211,3 +211,19 @@ export interface EstrattiContoResponse {
   dettaglio: Movimento[]
   generated_at: string
 }
+
+// Tipo di pagina/dashboard: overview + le fonti con pagina dedicata (le
+// stesse chiavi "fonti" del config cliente; i valori alimentano il parametro
+// `tipo` di /api/bollette). Condiviso da App, pannelli modali e hooks.
+export type Tipo =
+  | 'overview'
+  | 'luce'
+  | 'gas'
+  | 'acqua'
+  | 'tari'
+  | 'condominio'
+  | 'aci'
+  | 'internet'
+  | 'assicurazioni'
+  | 'stipendio'
+  | 'estratti_conto'

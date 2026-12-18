@@ -164,7 +164,7 @@ Tutti gli errori 500 restituiscono un dettaglio generico `errore interno (id <er
 **Backend (pytest, `tests/`)** — unit e integration leggeri, nessun DB esterno (datasource mockato, Redis in fallback):
 
 ```bash
-pip install -r requirements-local.txt pytest
+pip install -r requirements-local.txt -r requirements-dev.txt
 pytest -v          # 30 test: cache LRU, PBKDF2, sessioni HMAC, retry/timeout
                    # datasource, traduzione DuckDB, probe, shape errori 422/503
 ```
@@ -174,10 +174,10 @@ pytest -v          # 30 test: cache LRU, PBKDF2, sessioni HMAC, retry/timeout
 **CI (GitHub Actions, `.github/workflows/ci.yml`)** — a ogni push/PR su `master`:
 
 1. **backend**: `ruff check` (config in `ruff.toml`) + `pytest`;
-2. **frontend**: test KPI + `tsc --noEmit && vite build` + eslint (non bloccante finché il monolite `App.tsx` non è diviso) + generazione di `package-lock.json` caricato come artifact;
+2. **frontend**: test KPI + `tsc --noEmit && vite build` + ESLint (**errori bloccanti**, incluse le regressioni `react-hooks/rules-of-hooks`; i warning hanno un budget *ratchet* in `.github/eslint-warnings-baseline` che può solo scendere) + generazione e **commit automatico** di `package-lock.json`;
 3. **docker**: build dell'immagine (frontend compilato dentro, runtime non-root con HEALTHCHECK).
 
-**`package-lock.json` non è committato** perché npm non è eseguibile sul compute Databricks dove si sviluppa (binario incompatibile). Per renderlo definitivo: scaricare l'artifact `package-lock` da una run CI, committarlo nel repo e sostituire `npm install` con `npm ci` nel workflow e nel Dockerfile (build riproducibili e `npm audit` affidabile).
+**`package-lock.json`**: npm non è eseguibile sul compute Databricks dove si sviluppa (binario incompatibile), quindi è la CI a generarlo e a **committarlo automaticamente** su `master` a ogni push in cui manca o è cambiato. Dalla run successiva l'installazione avviene con `npm ci` (workflow e Dockerfile): build riproducibili e `npm audit` affidabile. I warning ESLint non bloccano la build ma non possono accumularsi: se superano la baseline la run va in rosso, se calano la baseline viene abbassata (e ricommettata) automaticamente.
 
 **Docker**: `docker-compose.yml` aggiunge Redis (tetto `maxmemory`) e resource limits CPU/memoria; con `DATA_BACKEND=databricks` + `REDIS_URL` il deploy è senza stato e le repliche scalano (`--scale app=3`). Dettagli in `DEPLOY_ESTERNO.md` §5.
 
@@ -187,5 +187,5 @@ pytest -v          # 30 test: cache LRU, PBKDF2, sessioni HMAC, retry/timeout
 - [ ] Test di integrazione database (SQL warehouse di test o DuckDB con parquet fixture).
 - [ ] Migrazioni/versioning schema config (clienti, abbonamenti, piani): oggi le colonne si aggiungono a mano.
 - [ ] Ambiente staging separato + deploy automatico da CI.
-- [ ] Test di sicurezza automatizzati (scan dipendenze con lockfile, audit di secret, penetration test di base).
+- [ ] Test di sicurezza automatizzati (audit di secret, penetration test di base; lo scan dipendenze è ora fattibile con `npm audit` sul lockfile committato dalla CI).
 - [ ] Frontend unit test (Vitest) dopo lo split di `App.tsx` in moduli.

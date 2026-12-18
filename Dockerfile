@@ -19,9 +19,12 @@
 # --- Stage 1: build del frontend React ---
 FROM node:20-slim AS frontend
 WORKDIR /app
-COPY package.json tsconfig.json ./
+COPY package*.json tsconfig.json ./
 COPY frontend/ ./frontend/
-RUN npm install && npm run build
+# Con il package-lock.json committato dalla CI l'installazione è esatta e
+# riproducibile (npm ci); fallback a npm install solo se il lockfile manca
+# ancora (primissime build dopo il clone).
+RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi && npm run build
 
 # --- Stage 2: runtime Python ---
 FROM python:3.12-slim

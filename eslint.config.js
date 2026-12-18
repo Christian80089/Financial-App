@@ -1,6 +1,8 @@
 // Linting frontend (flat config, ESLint 9 + typescript-eslint).
-// In CI: `npx eslint frontend/src` (step non bloccante finché il monolite
-// App.tsx non è stato diviso in moduli — vedi roadmap in DEPLOY_ESTERNO.md).
+// In CI: `npx eslint frontend/src` — gli ERRORI bloccano la pipeline (comprese
+// le regressioni react-hooks/rules-of-hooks); i WARNING sono ratchettati da
+// .github/eslint-warnings-baseline: la CI fallisce se aumentano e abbassa la
+// baseline a ogni miglioramento.
 import js from '@eslint/js'
 import tseslint from 'typescript-eslint'
 import reactHooks from 'eslint-plugin-react-hooks'
