@@ -41,11 +41,11 @@ from fastapi.responses import (
 # Livello di accesso dati: backend Databricks (default) o locale su DuckDB,
 # selezionato dalla variabile d'ambiente DATA_BACKEND (vedi backend/datasource.py).
 try:
-    from .datasource import QueryTimeoutError, get_client, run_query  # pacchetto backend.* (uvicorn backend.main:app)
+    from .datasource import QueryTimeoutError, run_query  # pacchetto backend.* (uvicorn backend.main:app)
     from .login_page import _LOGIN_PAGE_HTML
     from . import redis_store
 except ImportError:
-    from datasource import QueryTimeoutError, get_client, run_query  # import come modulo top-level
+    from datasource import QueryTimeoutError, run_query  # import come modulo top-level
     from login_page import _LOGIN_PAGE_HTML
     import redis_store
 
