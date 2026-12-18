@@ -2,7 +2,7 @@
   --ink: #0f172a;
   --ink-soft: #64748b;
   --line: #e2e8f0;
-  --surface: rgba(255, 255, 255, 0.86);
+  --surface: rgba(255, 255, 255, 0.92);
   --brand: #6366f1;
   --brand-soft: #eef2ff;
   --green: #059669;
@@ -149,7 +149,6 @@ body {
 
 .kpi {
   background: var(--surface);
-  backdrop-filter: blur(10px);
   border: 1px solid rgba(226, 232, 240, 0.9);
   border-radius: var(--radius);
   padding: 18px 20px;
@@ -157,11 +156,10 @@ body {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  transition: transform 0.22s ease, box-shadow 0.22s ease, border-color 0.22s ease;
+  transition: box-shadow 0.22s ease, border-color 0.22s ease;
 }
 
 .kpi:hover {
-  transform: translateY(-3px);
   border-color: #c7d2fe;
   box-shadow: var(--shadow-md);
 }
@@ -190,16 +188,14 @@ body {
 
 .card {
   background: var(--surface);
-  backdrop-filter: blur(10px);
   border: 1px solid rgba(226, 232, 240, 0.85);
   border-radius: var(--radius);
   padding: 18px 20px;
   box-shadow: var(--shadow-sm);
-  transition: transform 0.22s ease, box-shadow 0.22s ease;
+  transition: box-shadow 0.22s ease;
 }
 
 .card:hover {
-  transform: translateY(-2px);
   box-shadow: var(--shadow-md);
 }
 
