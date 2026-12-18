@@ -1530,25 +1530,31 @@ export default function OverviewDashboard({
         {scadenze && (
           <div
             className="kpi kpi-hero kpi-click"
-            title="Clic per l'elenco dei documenti da pagare e scaduti"
             onClick={() => setScadenzeOpen(true)}
+            title="Clic per l'elenco dei documenti da pagare e scadute"
           >
-            <span className="kpi-label">Da pagare / scadute</span>
-            <div className="kpi-value">{eur(scadenze.totDaPagare)}</div>
-            <div className="kpi-sub">
-              {scadenze.future.length} da pagare ·{' '}
-              {scadenze.scadute.length > 0 ? (
-                <span className="text-bad">⚠️ {scadenze.scadute.length} scadute</span>
-              ) : (
-                <span className="text-good">✓ nessuna scaduta</span>
-              )}
-              {scadenze.inScadenza.length > 0 && (
-                <>
-                  {' · '}
-                  <span className="text-warn">⏰ {scadenze.inScadenza.length} entro 7 giorni</span>
-                </>
-              )}
-            </div>
+            <span
+              className="kpi-label"
+              title="Documenti da pagare con scadenza a venire e documenti scaduti (nessuno dei due segnato pagato): solo lo stato pagamento decide se un documento è pagato"
+            >
+              Da pagare / scadute
+            </span>
+            <span className="kpi-value">
+              {scadenze.future.length} <span className="kpi-unit">da pagare</span>
+            </span>
+            <span className="kpi-sub">{eur(scadenze.totDaPagare)} da pagare</span>
+            {scadenze.scadute.length > 0 ? (
+              <span className="kpi-sub text-bad">
+                ⚠️ {scadenze.scadute.length} scadute · {eur(scadenze.totScadute)}
+              </span>
+            ) : (
+              <span className="kpi-sub text-good">✓ nessuna scaduta</span>
+            )}
+            {scadenze.inScadenza.length > 0 && (
+              <span className="kpi-sub text-warn">
+                ⏰ {scadenze.inScadenza.length} in scadenza entro 7 giorni
+              </span>
+            )}
           </div>
         )}
 
@@ -1571,17 +1577,24 @@ export default function OverviewDashboard({
           )}
         </div>
 
-        {alertList.length > 0 && (
-          <div className="kpi kpi-hero">
-            <span className="kpi-label">Alert aperti ({alertList.length})</span>
-            {alertList.slice(0, 6).map((a, i) => (
+        <div className="kpi kpi-hero">
+          <span
+            className="kpi-label"
+            title="Anomalie aperte: scadute, scadenze ravvicinate, possibili doppioni, aumenti anomali, PDF da revisionare. Clic per aprire il dettaglio."
+          >
+            Alert aperti ({alertList.length})
+          </span>
+          {alertList.length === 0 ? (
+            <span className="kpi-value kpi-value-sm">Nessun alert</span>
+          ) : (
+            alertList.slice(0, 6).map((a, i) => (
               <button key={i} className="alert-item" onClick={a.onClick} title={a.title}>
                 <span className="alert-prio">{a.prio === 'alta' ? '🔴' : a.prio === 'media' ? '🟠' : '🟡'}</span>{' '}
                 {a.testo}
               </button>
-            ))}
-          </div>
-        )}
+            ))
+          )}
+        </div>
 
         <div className="kpi kpi-hero">
           <span className="kpi-label">Stato elaborazione documenti</span>
