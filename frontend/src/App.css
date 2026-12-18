@@ -2948,6 +2948,11 @@ select:focus-visible {
   margin: 6px 0 2px;
 }
 
+.confronto-periodo-add {
+  font-size: 0.8rem;
+  padding: 6px 12px;
+}
+
 .confronto-periodo {
   display: flex;
   align-items: center;

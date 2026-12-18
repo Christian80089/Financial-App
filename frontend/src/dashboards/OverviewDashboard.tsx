@@ -1558,37 +1558,33 @@ export default function OverviewDashboard({
         )}
 
         {alertList.length > 0 && (
-          <div className="kpi kpi-hero kpi-hero-bad">
-            <span className="kpi-label">Alert aperti</span>
-            <div className="kpi-sub">
-              {alertList.slice(0, 6).map((a, i) => (
-                <button
-                  key={`${a.prio}-${i}`}
-                  className={`alert-item ${a.prio}`}
-                  title={a.title}
-                  onClick={a.onClick}
-                >
-                  {a.prio === 'alta' ? '🔴' : a.prio === 'media' ? '🟠' : '🟡'} {a.testo}
-                </button>
-              ))}
-            </div>
+          <div className="kpi kpi-hero">
+            <span className="kpi-label">Alert aperti ({alertList.length})</span>
+            {alertList.slice(0, 6).map((a, i) => (
+              <button key={i} className="alert-item" onClick={a.onClick} title={a.title}>
+                <span className="alert-prio">{a.prio === 'alta' ? '🔴' : a.prio === 'media' ? '🟠' : '🟡'}</span>{' '}
+                {a.testo}
+              </button>
+            ))}
           </div>
         )}
 
         <div className="kpi kpi-hero">
           <span className="kpi-label">Stato elaborazione documenti</span>
-          <div className="kpi-sub">
-            <span>
-              {(daRevisionare ?? 0) > 0 && (
-                <button className="etl-btn rev-badge hero-btn" onClick={onOpenRevisione}>
-                  🧾 Apri coda di revisione ({daRevisionare})
-                </button>
-              )}
-            </span>
-            <span className="hint">
-              {kpis.n} documenti · generati il {data ? dateFmt(data.generated_at) : '—'}
-            </span>
-          </div>
+          <span className="kpi-value">
+            {daRevisionare ?? '—'} <span className="kpi-unit">da revisionare</span>
+          </span>
+          {(daRevisionare ?? 0) > 0 ? (
+            <button className="etl-btn rev-btn" onClick={onOpenRevisione}>
+              🧾 Apri coda di revisione
+            </button>
+          ) : (
+            <span className="kpi-sub text-good">✓ nessun documento in attesa di conferma</span>
+          )}
+          <span className="kpi-sub">
+            {kpis.n} documenti/movimenti caricati
+            {data?.generated_at ? ` · aggiornato ${new Date(data.generated_at).toLocaleString('it-IT')}` : ''}
+          </span>
         </div>
       </section>
 
@@ -1624,27 +1620,40 @@ export default function OverviewDashboard({
       </section>
 
       <section className="card confronto-card">
-        <h3>Confronto periodi — {monthLabel(mom.lastKey)}</h3>
-        <p className="hint">
-          Il mese di riferimento è quello selezionato qui sotto; le righe sotto mostrano
-          i totali del mese vs il mese precedente (MoM) e lo stesso mese dell'anno
-          prima (YoY).
-        </p>
-        <div className="confronto-mesi">
-          <Select
-            ariaLabel="Mese di riferimento"
-            value={meseConfronto}
-            onChange={(v) => setMeseConfronto(String(v))}
-            options={mom.mesi.map((k) => ({ value: k, label: monthLabel(k) }))}
-          />
-          <button
-            className="etl-btn confronto-toggle"
-            onClick={() => setConfrontoCustomOpen((o) => !o)}
-            aria-expanded={confrontoCustomOpen}
-            aria-controls="confronto-custom"
-          >
-            Periodi custom {confrontoCustomOpen ? '▲' : '▼'}
-          </button>
+        <div className="confronto-head">
+          <h3>
+            Confronto periodi — {monthLabel(mom.lastKey)}{' '}
+            <span className="hint">vs mese precedente e stesso mese dell'anno prima (Δ€ e Δ%)</span>
+          </h3>
+          <div className="confronto-head-controls">
+            <label className="month-picker">
+              <span>Mese di riferimento</span>
+              <Select
+                value={meseConfronto}
+                options={mom.mesi.map((k) => ({ value: k, label: monthLabel(k) }))}
+                onChange={(v) => setMeseConfronto(String(v))}
+                ariaLabel="Mese di riferimento del confronto"
+              />
+            </label>
+            <button
+              type="button"
+              className={`confronto-toggle ${confrontoCustomOpen ? 'open' : ''}`}
+              onClick={() => setConfrontoCustomOpen((v) => !v)}
+              aria-expanded={confrontoCustomOpen}
+              aria-controls="confronto-custom"
+            >
+              Periodi custom
+              <svg viewBox="0 0 12 12" aria-hidden="true">
+                <path
+                  d="M2.5 4.5 6 8l3.5-3.5"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.6"
+                  strokeLinecap="round"
+                />
+              </svg>
+            </button>
+          </div>
         </div>
         <div className="table-wrapper">
           <table className="bollette-table">
@@ -1683,123 +1692,181 @@ export default function OverviewDashboard({
 
         {confrontoCustomOpen && (
           <div id="confronto-custom" className="confronto-sub">
-            <p className="hint">
-              Fino a 4 periodi custom (range di mesi o singolo mese, formato YYYY-MM):
-              il backend aggrega entrate/uscite/risparmio per periodo, con
-              breakdown per fonte o categoria.
-            </p>
-            <div className="filter-group">
-              <span className="filter-label">Raggruppa per</span>
-              {(['fonte', 'categoria'] as ('fonte' | 'categoria')[]).map((g) => (
+            <div className="confronto-sub-head">
+              <h4>
+                Confronto periodi custom{' '}
+                <span className="hint">fino a 4 periodi: un mese o un range di mesi</span>
+              </h4>
+              <div className="confronto-controls">
                 <Chip
-                  key={g}
-                  active={confrontoRaggruppa === g}
-                  onClick={() => setConfrontoRaggruppa(g)}
+                  active={confrontoRaggruppa === 'fonte'}
+                  onClick={() => {
+                    setConfrontoRaggruppa('fonte')
+                    setConfrontoQuery({
+                      periodi: serializePeriodiConfronto(confrontoPeriodi),
+                      raggruppa: 'fonte',
+                    })
+                  }}
                 >
-                  {g === 'fonte' ? 'Fonte' : 'Categoria'}
-                </Chip>
-              ))}
-            </div>
-            {confrontoPeriodi.map((r, i) => (
-              <div key={i} className="confronto-periodo">
-                <input
-                  type="month"
-                  value={r.da}
-                  onChange={(e) => setPeriodoConfronto(i, 'da', e.target.value)}
-                  aria-label={`Periodo ${i + 1} dal mese`}
-                />
-                <span className="hint">→</span>
-                <input
-                  type="month"
-                  value={r.a}
-                  onChange={(e) => setPeriodoConfronto(i, 'a', e.target.value)}
-                  aria-label={`Periodo ${i + 1} al mese`}
-                />
+                  Fonte
+                </Chip>{' '}
+                <Chip
+                  active={confrontoRaggruppa === 'categoria'}
+                  onClick={() => {
+                    setConfrontoRaggruppa('categoria')
+                    setConfrontoQuery({
+                      periodi: serializePeriodiConfronto(confrontoPeriodi),
+                      raggruppa: 'categoria',
+                    })
+                  }}
+                >
+                  Categoria
+                </Chip>{' '}
                 <button
-                  className="filter-reset confronto-periodo-del"
-                  disabled={confrontoPeriodi.length <= 1}
-                  onClick={() => rimuoviPeriodoConfronto(i)}
-                  aria-label={`Rimuovi periodo ${i + 1}`}
+                  type="button"
+                  className="etl-btn"
+                  disabled={confrontoLoading || !confrontoPeriodi.some((r) => r.da)}
+                  onClick={() =>
+                    setConfrontoQuery({
+                      periodi: serializePeriodiConfronto(confrontoPeriodi),
+                      raggruppa: confrontoRaggruppa,
+                    })
+                  }
                 >
-                  ✕
+                  {confrontoLoading ? 'Calcolo…' : 'Confronta'}
                 </button>
               </div>
-            ))}
-            <button className="etl-btn" onClick={aggiungiPeriodoConfronto} disabled={confrontoPeriodi.length >= 4}>
-              + Aggiungi periodo
-            </button>
-            <button
-              className="etl-btn"
-              disabled={confrontoLoading || !confrontoPeriodi.some((r) => r.da)}
-              onClick={() =>
-                setConfrontoQuery({
-                  periodi: serializePeriodiConfronto(confrontoPeriodi),
-                  raggruppa: confrontoRaggruppa,
-                })
-              }
-            >
-              {confrontoLoading ? 'Calcolo…' : 'Confronta'}
-            </button>
-            {confrontoErrore && <p className="etl-msg etl-err">⚠️ {confrontoErrore}</p>}
-            {confrontoCustomOpen && renderConfronto()}
+            </div>
+            <div className="confronto-periodi">
+              {confrontoPeriodi.map((r, i) => (
+                <div key={i} className="confronto-periodo">
+                  <span className="confronto-periodo-n" aria-hidden="true">
+                    {i + 1}
+                  </span>
+                  <input
+                    type="month"
+                    value={r.da}
+                    onChange={(e) => setPeriodoConfronto(i, 'da', e.target.value)}
+                    aria-label={`Periodo ${i + 1}: mese iniziale`}
+                  />
+                  <span className="confronto-periodo-sep" aria-hidden="true">
+                    →
+                  </span>
+                  <input
+                    type="month"
+                    value={r.a}
+                    onChange={(e) => setPeriodoConfronto(i, 'a', e.target.value)}
+                    aria-label={`Periodo ${i + 1}: mese finale (opzionale)`}
+                    title="Opzionale: vuoto = mese singolo"
+                  />
+                  <button
+                    type="button"
+                    className="filter-reset confronto-periodo-del"
+                    onClick={() => rimuoviPeriodoConfronto(i)}
+                    disabled={confrontoPeriodi.length <= 1}
+                    aria-label={`Rimuovi periodo ${i + 1}`}
+                    title="Rimuovi periodo"
+                  >
+                    ✕
+                  </button>
+                </div>
+              ))}
+              <button
+                type="button"
+                className="etl-btn confronto-periodo-add"
+                onClick={aggiungiPeriodoConfronto}
+                disabled={confrontoPeriodi.length >= 4}
+              >
+                + Aggiungi periodo
+              </button>
+            </div>
+            {confrontoErrore && <p className="hint">{confrontoErrore}</p>}
+            {renderConfronto()}
           </div>
         )}
       </section>
 
-      <section className="card">
-        <h3>Budget vs speso</h3>
-        <div className="budget-picker">
-          <Select
-            ariaLabel="Anno"
-            value={String(budgetAnno)}
-            onChange={(v) => setBudgetAnno(Number(v))}
-            options={Array.from({ length: 6 }, (_, i) => new Date().getFullYear() - i).map((y) => ({
-              value: String(y),
-              label: String(y),
-            }))}
-          />
-          <Select
-            ariaLabel="Mese"
-            value={String(budgetMese)}
-            onChange={(v) => setBudgetMese(Number(v))}
-            options={MESI.map((m, i) => ({ value: String(i + 1), label: m }))}
-          />
+      <section className="card confronto-card">
+        <div className="confronto-head">
+          <h3>
+            Budget vs speso{' '}
+            <span className="hint">consuntivo per fonte; le fonti annuali confrontano l'intero anno</span>
+          </h3>
+          <div className="budget-picker">
+            <label className="month-picker">
+              <span>Anno</span>
+              <Select
+                value={String(budgetAnno)}
+                options={Array.from({ length: 6 }, (_, i) => new Date().getFullYear() - i).map((y) => ({
+                  value: String(y),
+                  label: String(y),
+                }))}
+                onChange={(v) => setBudgetAnno(Number(v))}
+                ariaLabel="Anno del consuntivo budget"
+              />
+            </label>
+            <label className="month-picker">
+              <span>Mese</span>
+              <Select
+                value={String(budgetMese)}
+                options={MESI.map((m, i) => ({ value: String(i + 1), label: m }))}
+                onChange={(v) => setBudgetMese(Number(v))}
+                ariaLabel="Mese del consuntivo budget"
+              />
+            </label>
+          </div>
         </div>
-        {budgetErrore && <p className="etl-msg etl-err">⚠️ {budgetErrore}</p>}
+        {budgetErrore && <p className="hint">{budgetErrore}</p>}
         {budgetLoading && <p className="hint">calcolo in corso…</p>}
         {renderBudgetConsumo()}
       </section>
 
-      <section className="card">
-        <h3>Obiettivi di risparmio</h3>
+      <section className="card confronto-card">
+        <div className="confronto-head">
+          <h3>
+            Obiettivi di risparmio{' '}
+            <span className="hint">il progresso è il netto cumulato (entrate − uscite) dalla data di inizio</span>
+          </h3>
+        </div>
         <div className="obiettivi-form">
-          <input
-            type="text"
-            value={obiettivoNome}
-            onChange={(e) => setObiettivoNome(e.target.value)}
-            placeholder="Nome obiettivo"
-            aria-label="Nome obiettivo"
-          />
-          <input
-            type="number"
-            value={obiettivoImporto}
-            onChange={(e) => setObiettivoImporto(e.target.value)}
-            placeholder="Target €"
-            aria-label="Target €"
-            step="0.01"
-            min="0"
-          />
-          <input
-            type="date"
-            value={obiettivoData}
-            onChange={(e) => setObiettivoData(e.target.value)}
-            aria-label="Data target"
-          />
-          <button className="etl-btn" disabled={obiettiviBusy || !obiettivoNome.trim() || !obiettivoData} onClick={() => void creaObiettivo()}>
-            {obiettiviBusy ? 'Salvataggio…' : 'Aggiungi'}
+          <label className="obiettivi-field obiettivi-field-nome">
+            <span>Nome</span>
+            <input
+              type="text"
+              value={obiettivoNome}
+              onChange={(e) => setObiettivoNome(e.target.value)}
+              placeholder="es. Fondo emergenza"
+            />
+          </label>
+          <label className="obiettivi-field obiettivi-field-importo">
+            <span>Target €</span>
+            <input
+              type="number"
+              step="0.01"
+              min="0"
+              value={obiettivoImporto}
+              onChange={(e) => setObiettivoImporto(e.target.value)}
+              placeholder="es. 5000"
+            />
+          </label>
+          <label className="obiettivi-field obiettivi-field-data">
+            <span>Entro il</span>
+            <input
+              type="date"
+              value={obiettivoData}
+              onChange={(e) => setObiettivoData(e.target.value)}
+            />
+          </label>
+          <button
+            type="button"
+            className="etl-btn"
+            onClick={() => void creaObiettivo()}
+            disabled={obiettiviBusy || !obiettivoNome.trim() || !obiettivoData}
+          >
+            {obiettiviBusy ? '…' : 'Aggiungi'}
           </button>
         </div>
-        {obiettiviErrore && <p className="etl-msg etl-err">⚠️ {obiettiviErrore}</p>}
+        {obiettiviErrore && <p className="hint">{obiettiviErrore}</p>}
         {obiettiviLoading && <p className="hint">caricamento…</p>}
         {obiettiviMsg && (
           <div className={`toast ${obiettiviMsgTipo === 'err' ? 'toast-err' : ''}`} role="status" aria-live="polite">
@@ -1854,123 +1921,71 @@ export default function OverviewDashboard({
       </section>
 
       <section className="card">
-        <h3>Dettaglio</h3>
+        <h3>
+          Dettaglio{' '}
+          <span className="hint">
+            ({sorted.length} righe — clicca le intestazioni per ordinare; clicca la categoria
+            per aprire la dashboard dedicata)
+          </span>
+        </h3>
         <div className="table-filters">
-          <div className="filter-group">
-            <span className="filter-label">Data</span>
+          <label className="table-filter">
+            <span>Dal</span>
             <input
               type="date"
               value={colDal}
-              onChange={(e) => {
-                setColDal(e.target.value)
-                setPage(1)
-              }}
-              aria-label="Filtro data dal"
+              onChange={(e) => { setColDal(e.target.value); setPage(1) }}
             />
-            <span className="hint">→</span>
+          </label>
+          <label className="table-filter">
+            <span>Al</span>
             <input
               type="date"
               value={colAl}
-              onChange={(e) => {
-                setColAl(e.target.value)
-                setPage(1)
-              }}
-              aria-label="Filtro data al"
+              onChange={(e) => { setColAl(e.target.value); setPage(1) }}
             />
-          </div>
-          <div className="filter-group">
-            <span className="filter-label">Categoria</span>
-            <select
+          </label>
+          <label className="table-filter">
+            <span>Categoria</span>
+            <Select
               value={colCat}
-              onChange={(e) => {
-                setColCat(e.target.value)
-                setPage(1)
-              }}
-              aria-label="Filtro categoria"
-            >
-              <option value="">Tutte le categorie</option>
-              {categorieFiltro.map((c) => (
-                <option key={c} value={c}>
-                  {c}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div className="filter-group">
-            <span className="filter-label">Descrizione</span>
+              options={[{ value: '', label: 'Tutte le categorie' }, ...categorieFiltro.map((c) => ({ value: c, label: c }))]}
+              onChange={(v) => { setColCat(String(v)); setPage(1) }}
+              ariaLabel="Filtro categoria"
+            />
+          </label>
+          <label className="table-filter table-filter-wide">
+            <span>Descrizione</span>
             <input
               type="search"
               value={colDesc}
-              onChange={(e) => {
-                setColDesc(e.target.value)
-                setPage(1)
-              }}
-              placeholder="Cerca descrizione…"
-              aria-label="Filtro descrizione"
+              onChange={(e) => { setColDesc(e.target.value); setPage(1) }}
+              placeholder="Cerca nel dettaglio"
             />
+          </label>
+          <label className="table-filter">
+            <span>Importo min (€)</span>
+            <input type="number" step="0.01" value={colMin} onChange={(e) => { setColMin(e.target.value); setPage(1) }} placeholder="0" />
+          </label>
+          <label className="table-filter">
+            <span>Importo max (€)</span>
+            <input type="number" step="0.01" value={colMax} onChange={(e) => { setColMax(e.target.value); setPage(1) }} placeholder="0" />
+          </label>
+          <div className="quick-filters">
+            <span className="quick-label">Rapidi</span>
+            <button onClick={() => setPeriodoColonna(new Date(new Date().getFullYear(), new Date().getMonth(), 1), new Date())}>Mese corrente</button>
+            <button onClick={() => setPeriodoColonna(new Date(Date.now() - 29 * 86400000), new Date())}>Ultimi 30 giorni</button>
+            <button onClick={() => setPeriodoColonna(new Date(new Date().getFullYear() - 1, 0, 1), new Date())}>Ultimi 12 mesi</button>
+            <button onClick={() => setImportiColonna('', '50')}>Fino a 50 €</button>
+            <button onClick={() => setImportiColonna('50', '200')}>50–200 €</button>
+            <button onClick={() => setImportiColonna('200', '')}>Oltre 200 €</button>
           </div>
-          <div className="filter-group">
-            <span className="filter-label">Importo</span>
-            <input
-              type="number"
-              value={colMin}
-              onChange={(e) => {
-                setColMin(e.target.value)
-                setPage(1)
-              }}
-              placeholder="min €"
-              aria-label="Filtro importo minimo"
-            />
-            <span className="hint">–</span>
-            <input
-              type="number"
-              value={colMax}
-              onChange={(e) => {
-                setColMax(e.target.value)
-                setPage(1)
-              }}
-              placeholder="max €"
-              aria-label="Filtro importo massimo"
-            />
-          </div>
-          <div className="filter-group">
-            <span className="filter-label">Periodo</span>
-            <button className="chip" onClick={() => setPeriodoColonna(new Date(), new Date())}>
-              Mese corrente
-            </button>
-            <button
-              className="chip"
-              onClick={() => setPeriodoColonna(new Date(Date.now() - 29 * 86400000), new Date())}
-            >
-              Ultimi 30 giorni
-            </button>
-            <button
-              className="chip"
-              onClick={() => setPeriodoColonna(new Date(Date.now() - 365 * 86400000), new Date())}
-            >
-              Ultimi 12 mesi
-            </button>
-          </div>
-          <div className="filter-group">
-            <span className="filter-label">Importo</span>
-            <button className="chip" onClick={() => setImportiColonna('', '50')}>
-              Fino a 50 €
-            </button>
-            <button className="chip" onClick={() => setImportiColonna('50', '200')}>
-              50–200 €
-            </button>
-            <button className="chip" onClick={() => setImportiColonna('200', '')}>
-              Oltre 200 €
-            </button>
-          </div>
-          {colFiltriAttivi && (
-            <button className="filter-reset" onClick={azzeraFiltriColonna}>
-              ✕ Azzera filtri
-            </button>
-          )}
+          <button className="filter-reset" onClick={azzeraFiltriColonna} disabled={!colFiltriAttivi}>
+            ✕ Azzera filtri
+          </button>
         </div>
         <div className="table-wrapper">
-          <table className="overview-detail-table">
+          <table className="bollette-table overview-detail-table">
             <thead>
               <tr>
                 <th onClick={() => toggleSort('data_movimento')} style={{ cursor: 'pointer' }}>
@@ -1994,8 +2009,8 @@ export default function OverviewDashboard({
                 const isEntrata = r.tipo === 'entrata'
                 return (
                   <tr key={`${pagina}-${idx}-${r.file_path}`}>
-                    <td className="nw">{dateFmt(r.data_movimento)}</td>
-                    <td>
+                    <td>{dateFmt(r.data_movimento)}</td>
+                    <td className="wrap">
                       {fi ? (
                         <button
                           className="badge"
@@ -2046,22 +2061,32 @@ export default function OverviewDashboard({
           </table>
         </div>
         <div className="pagination">
-          <button disabled={pagina <= 1} onClick={() => setPage(pagina - 1)}>
+          <button
+            className="page-btn"
+            onClick={() => setPage(Math.max(1, pagina - 1))}
+            disabled={pagina <= 1}
+          >
             ← Precedente
           </button>
           <span className="page-info">
             Pagina {pagina} di {totPagine}
           </span>
-          <button disabled={pagina >= totPagine} onClick={() => setPage(pagina + 1)}>
+          <button
+            className="page-btn"
+            onClick={() => setPage(Math.min(totPagine, pagina + 1))}
+            disabled={pagina >= totPagine}
+          >
             Successiva →
           </button>
-          <Select
-            ariaLabel="Righe"
-            value={String(pageSize)}
-            onChange={(v) => {
-              setPageSize(Number(v))
-              setPage(1)
-            }}
+          <label className="page-size">
+            Per pagina:{' '}
+            <Select
+              value={String(pageSize)}
+              onChange={(v) => {
+                setPageSize(Number(v))
+                setPage(1)
+              }}
+              ariaLabel="Numero di righe per pagina"
             options={[
               [10, '10'],
               [25, '25'],
@@ -2071,6 +2096,7 @@ export default function OverviewDashboard({
               [999999, 'Tutti'],
             ].map(([v, l]) => ({ value: String(v), label: String(l) }))}
           />
+          </label>
         </div>
       </section>
 
