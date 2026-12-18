@@ -18,6 +18,21 @@ Backend disponibili tramite la variabile d'ambiente DATA_BACKEND:
 Le query sono scritte nel dialetto Spark/Databricks; per DuckDB l'unica
 funzione Spark-specifica usata dall'app (``date_format(d, 'dd/MM/yyyy')``)
 viene tradotta in ``strftime``.
+
+Concorrenza e timeout (vedi ``run_query``):
+
+- Databricks: ogni statement ha un timeout complessivo configurabile
+  (``BOLLETTE_QUERY_TIMEOUT_S``, default 60s) con cancel dello statement
+  scaduto; la concorrenza per processo è limitata da un semaphore
+  (``BOLLETTE_MAX_CONCURRENT_QUERIES``, default 4) e i retry con backoff
+  avvengono SOLO su errori recuperabili (429/5xx temporanei, rete), mai su
+  query SQL fallite.
+- DuckDB (``local``): una sola connessione per processo, serializzata da un
+  lock — la connessione non è thread-safe per esecuzioni concorrenti.
+  Strategia multi-istanza: ogni replica ha la propria connessione read-only
+  sulle viste parquet (nessuno stato condiviso), quindi più istanze local
+  non si confliggono; per dati condivisi in scrittura serve un backend
+  client/server (Databricks, o PostgreSQL in futuro).
 """
 from __future__ import annotations
 
@@ -25,6 +40,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 from datetime import date, datetime
 from decimal import Decimal
@@ -39,10 +55,15 @@ DATA_DIR = os.environ.get("DATA_DIR", os.path.join(_REPO_ROOT, "data"))
 
 
 def run_query(sql: str) -> list[dict[str, Any]]:
-    """Esegue una query sul backend configurato e restituisce righe-dizionario."""
+    """Esegue una query sul backend configurato e restituisce righe-dizionario.
+
+    Databricks: timeout complessivo per statement con cancel, concorrenza
+    limitata e retry con backoff solo su errori recuperabili. Locale: le
+    query DuckDB sono serializzate da un lock di processo.
+    """
     if DATA_BACKEND == "local":
         return _run_local(sql)
-    return _run_databricks(sql)
+    return _run_databricks_retry(sql)
 
 
 # --- Backend Databricks (SQL warehouse + Unity Catalog, default) ---
@@ -90,19 +111,85 @@ def _get_warehouse_id() -> str:
     return _warehouse_id
 
 
-def _run_databricks(sql: str) -> list[dict[str, Any]]:
+# --- Timeout, concorrenza e retry (backend Databricks) ---
+# Timeout complessivo per statement: l'API attende lato server fino a 50s
+# (wait_timeout), il polling client-side copre il resto e allo scadere lo
+# statement viene cancellato (niente query orfane che consumano il warehouse).
+_QUERY_TIMEOUT_S = max(10.0, float(os.environ.get("BOLLETTE_QUERY_TIMEOUT_S", "60")))
+# Max statement in volo per processo: FastAPI sbriga le richieste sync in un
+# threadpool (decine di thread) e senza limite si satura il warehouse.
+_MAX_CONCURRENT_QUERIES = max(1, int(os.environ.get("BOLLETTE_MAX_CONCURRENT_QUERIES", "4")))
+_db_semaphore = threading.Semaphore(_MAX_CONCURRENT_QUERIES)
+_RETRY_ATTEMPTS = 3
+
+
+class QueryTimeoutError(RuntimeError):
+    """La query ha superato il timeout complessivo configurato."""
+
+
+def _is_recoverable(exc: Exception) -> bool:
+    """True solo per errori transitori: rate limit, 5xx temporanei, rete.
+
+    Le query SQL fallite (sintassi, permessi, tabella assente...) NON sono
+    recuperabili: ritentarle è inutile e maschera l'errore reale.
+    """
+    code = str(getattr(exc, "error_code", "") or "").upper()
+    if code in {"TOO_MANY_REQUESTS", "TEMPORARILY_UNAVAILABLE", "REQUEST_LIMIT_EXCEEDED"}:
+        return True
+    if isinstance(exc, TimeoutError):
+        # i timeout di rete hanno già il deadline complessivo del singolo
+        # statement: ritentarli raddoppia l'attesa percepita dal client
+        return False
+    # Errori di trasporto del client HTTP usato dal SDK (best effort sul
+    # nome della classe: requests/urllib non sono dipendenze dirette qui).
+    return type(exc).__name__ in {"ConnectionError", "ConnectTimeout", "ReadTimeout", "Timeout"}
+
+
+def _run_databricks_retry(sql: str) -> list[dict[str, Any]]:
+    for attempt in range(1, _RETRY_ATTEMPTS + 1):
+        try:
+            with _db_semaphore:
+                return _run_databricks_once(sql)
+        except QueryTimeoutError:
+            raise
+        except Exception as exc:
+            if attempt < _RETRY_ATTEMPTS and _is_recoverable(exc):
+                attesa = min(2.0**attempt, 8.0)
+                logger.warning(
+                    "Query Databricks retry %d/%d (errore recuperabile %s, attesa %.0fs): %s",
+                    attempt, _RETRY_ATTEMPTS, type(exc).__name__, attesa, exc,
+                )
+                time.sleep(attesa)
+                continue
+            raise
+    raise RuntimeError("retry esauriti")  # pragma: no cover
+
+
+def _run_databricks_once(sql: str) -> list[dict[str, Any]]:
     from databricks.sdk.service.sql import Disposition, Format, StatementState
 
     client = _get_client()
+    scadenza = time.time() + _QUERY_TIMEOUT_S
     stmt = client.statement_execution.execute_statement(
         statement=sql,
         warehouse_id=_get_warehouse_id(),
         disposition=Disposition.INLINE,
         format=Format.JSON_ARRAY,
+        # Attesa lato server (max 50s): la maggior parte delle query torna
+        # già chiusa, senza il polling client-side.
+        wait_timeout=f"{min(int(_QUERY_TIMEOUT_S), 50)}s",
     )
     # Poll until the statement is no longer running (INLINE is usually
     # immediate): interval breve per non sprecare fino a 1s a statement finito.
     while stmt.status.state in (StatementState.PENDING, StatementState.RUNNING):
+        if time.time() > scadenza:
+            try:
+                client.statement_execution.cancel_statement(stmt.statement_id)
+            except Exception:  # best effort: il cancel può già essere arrivato
+                logger.warning("cancel dello statement %s fallito", stmt.statement_id)
+            raise QueryTimeoutError(
+                f"query oltre la scadenza di {_QUERY_TIMEOUT_S:.0f}s (statement cancellato)"
+            )
         time.sleep(0.25)
         stmt = client.statement_execution.get_statement(stmt.statement_id)
     if stmt.status.state == StatementState.FAILED:
@@ -175,12 +262,18 @@ def _jsonify(value: Any) -> Any:
     return value
 
 
+# Lock di processo: la singola connessione DuckDB non è thread-safe per
+# esecuzioni concorrenti (FastAPI sbriga le richieste sync in threadpool).
+_duck_lock = threading.Lock()
+
+
 def _run_local(sql: str) -> list[dict[str, Any]]:
-    con = _get_duck()
-    cur = con.execute(_duck_sql(sql))
-    columns = [d[0] for d in cur.description]
-    rows = [
-        dict(zip(columns, [_jsonify(v) for v in row]))
-        for row in cur.fetchall()
-    ]
-    return rows
+    with _duck_lock:
+        con = _get_duck()
+        cur = con.execute(_duck_sql(sql))
+        columns = [d[0] for d in cur.description]
+        rows = [
+            dict(zip(columns, [_jsonify(v) for v in row]))
+            for row in cur.fetchall()
+        ]
+        return rows

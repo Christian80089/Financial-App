@@ -1,0 +1,58 @@
+# Deploy Docker Compose con resource limits.
+#
+# Deploy SENZA STATO (config qui sotto): DATA_BACKEND=databricks (i dati stanno
+# sul SQL warehouse) + REDIS_URL (sessioni server-side, rate limit e stato run
+# ETL su Redis): il container non scrive nulla su disco e le repliche sono
+# intercambiabili — si scala con `docker compose up --scale app=3`.
+#
+# Backend LOCAL (DuckDB sui parquet): decommentare il volume ./data e impostare
+# DATA_BACKEND=local — in quel caso ogni replica legge i propri parquet
+# (nessuno stato condiviso in scrittura, vedi backend/datasource.py).
+#
+# Health: il container eredita HEALTHCHECK su /healthz (liveness) dal Dockerfile;
+# la READINESS (GET /readyz: datasource verificato, 503 se giù) è pensata per il
+# load balancer/orchestratore, che toglie la replica dalla rotazione senza
+# riavviarla.
+services:
+  app:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      # Auth ops condivisa fuori da Databricks Apps (vedi DEPLOY_ESTERNO.md;
+      # oppure APP_USER_AUTH=table per il login per-utente).
+      APP_USERNAME: ${APP_USERNAME}
+      APP_PASSWORD: ${APP_PASSWORD}
+      # Deploy senza stato: dati su Databricks, stato di processo su Redis.
+      DATA_BACKEND: databricks
+      DATABRICKS_HOST: ${DATABRICKS_HOST}
+      DATABRICKS_CLIENT_ID: ${DATABRICKS_CLIENT_ID}
+      DATABRICKS_CLIENT_SECRET: ${DATABRICKS_CLIENT_SECRET}
+      BOLLETTE_WAREHOUSE_ID: ${BOLLETTE_WAREHOUSE_ID}
+      REDIS_URL: redis://redis:6379/0
+      # Solo backend local (scommentare anche il volume):
+      # DATA_BACKEND: local
+      # DATA_DIR: /app/data
+    # volumes:
+    #   - ./data:/app/data
+    depends_on:
+      - redis
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+        reservations:
+          memory: 256M
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    # Tetto di memoria anche dentro Redis (eviction LRU, niente OOM del nodo)
+    command: ["redis-server", "--maxmemory", "96mb", "--maxmemory-policy", "allkeys-lru"]
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 128M

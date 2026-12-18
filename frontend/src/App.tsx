@@ -8,6 +8,19 @@ import {
   loadCachedJson,
 } from './lib/clientCache'
 import { Select } from './components/Select'
+import { FocusTrap } from './components/FocusTrap'
+import { OfflineBanner } from './components/QueryState'
+import { useQueryClient } from '@tanstack/react-query'
+import { apiFetch } from './lib/api'
+import { esportaExcel, esportaPdfUi } from './lib/export'
+import {
+  useAbbonamento,
+  useAdminCheck,
+  useFonti,
+  useProfiloCheck,
+  useRevisioneCount,
+  useSessione,
+} from './hooks/queries'
 import type {
   ApiResponse,
   Bolletta,
@@ -3271,82 +3284,8 @@ function ScadenzePanel({
   )
 }
 
-function scaricaBlob(blob: Blob, nomeFile: string): void {
-  const url = URL.createObjectURL(blob)
-  const link = document.createElement('a')
-  link.href = url
-  link.download = nomeFile
-  link.click()
-  URL.revokeObjectURL(url)
-}
-
-// Export Excel multi-foglio: un foglio per fonte con i documenti confermati
-// selezionati nel pannello.
-async function esportaExcel(
-  fogli: { nome: string; righe: Record<string, unknown>[] }[],
-  nome: string,
-): Promise<void> {
-  const r = await fetch('/api/export/xlsx', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ fogli, nome }),
-  })
-  if (!r.ok) throw new Error(`esportazione Excel non riuscita (${r.status})`)
-  scaricaBlob(
-    await r.blob(),
-    `${nome}-${new Date().toISOString().slice(0, 10)}.xlsx`,
-  )
-}
-
-// PDF = screenshot reale dell'area content della UI, ridimensionato per A4 e
-// diviso in pagine verticali quando la dashboard è più alta di una pagina.
-async function esportaPdfUi(): Promise<void> {
-  const [{ default: html2canvas }, { jsPDF }] = await Promise.all([
-    import('html2canvas'),
-    import('jspdf'),
-  ])
-  const target = document.querySelector('main.content') as HTMLElement | null
-  if (!target) throw new Error('area della UI non trovata')
-
-  const canvas = await html2canvas(target, {
-    scale: 2,
-    useCORS: true,
-    backgroundColor: '#F6F7FB',
-    logging: false,
-  })
-  const pdf = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' })
-  const margine = 8
-  const larghezza = 210 - margine * 2
-  const altezzaPagina = 297 - margine * 2
-  const scale = larghezza / canvas.width
-  const altezzaTotale = canvas.height * scale
-  const nPagine = Math.ceil(altezzaTotale / altezzaPagina)
-
-  for (let pagina = 0; pagina < nPagine; pagina++) {
-    if (pagina) pdf.addPage('a4', 'p')
-    const yIniziale = (altezzaPagina / scale) * pagina
-    const yFinale = Math.min((altezzaPagina / scale) * (pagina + 1), canvas.height)
-    const ritaglio = document.createElement('canvas')
-    ritaglio.width = canvas.width
-    ritaglio.height = yFinale - yIniziale
-    const ctx = ritaglio.getContext('2d')
-    if (!ctx) throw new Error('canvas PDF non disponibile')
-    ctx.fillStyle = '#F6F7FB'
-    ctx.fillRect(0, 0, ritaglio.width, ritaglio.height)
-    ctx.drawImage(
-      canvas, 0, yIniziale, canvas.width, ritaglio.height,
-      0, 0, canvas.width, ritaglio.height,
-    )
-    pdf.addImage(
-      ritaglio.toDataURL('image/jpeg', 0.92), 'JPEG', margine, margine,
-      larghezza, ritaglio.height * scale,
-    )
-  }
-  scaricaBlob(
-    pdf.output('blob'),
-    `finanze-ui-${new Date().toISOString().slice(0, 10)}.pdf`,
-  )
-}
+// (scaricaBlob / esportaExcel / esportaPdfUi sono ora in lib/export.ts —
+// html2canvas e jspdf restano import dinamici lì, fuori dal bundle iniziale.)
 
 // Delta assoluto (€) e percentuale tra due periodi: abs null solo se il periodo
 // di riferimento non esiste, pct null anche con base zero (niente divisione
@@ -3439,6 +3378,116 @@ type TipoFilter = 'tutti' | 'entrata' | 'uscita'
 type SortKey = 'data_movimento' | 'categoria' | 'descrizione' | 'importo_eur'
 type SortDir = 'asc' | 'desc'
 
+// Confronto multi-periodo custom (backend routers/confronto.py): totali per
+// periodo e breakdown per fonte o categoria, già aggregati dal server.
+interface ConfrontoVoce {
+  fonte?: string | null
+  categoria?: string | null
+  entrate: number
+  uscite: number
+  n: number
+}
+interface ConfrontoPeriodoPayload {
+  id: number
+  label: string
+  da: string
+  a: string
+  entrate: number
+  uscite: number
+  risparmio: number
+  n: number
+  voci: ConfrontoVoce[]
+}
+interface ConfrontoResponse {
+  periodi: ConfrontoPeriodoPayload[]
+  raggruppa?: string
+  generated_at?: string
+}
+// Default del confronto custom: mese scorso e stesso mese dell'anno prima.
+const defaultPeriodiConfronto = (): string => {
+  const ora = new Date()
+  const y = ora.getFullYear()
+  // mese scorso in 1-based: getMonth() è il corrente 0-based, quindi il
+  // precedente è getMonth() stesso (0 = gennaio → dicembre dell'anno prima).
+  const mm = ora.getMonth() === 0 ? 12 : ora.getMonth()
+  const yy = ora.getMonth() === 0 ? y - 1 : y
+  const p = (a: number, mo: number) => `${a}-${String(mo).padStart(2, '0')}`
+  return `${p(yy - 1, mm)},${p(yy, mm)}`
+}
+
+// Previsioni di liquidità (backend routers/previsioni.py): voci 'nota'
+// (scadenze future certe da pagare) e 'stimata' (ricorrenze inferite dallo
+// storico: cadenza per fonte, importo mediana per documento).
+interface PrevisioniVoce {
+  tipo: string
+  come: string
+  fonte?: string | null
+  fornitore?: string | null
+  importo: number
+  data: string
+}
+interface PrevisioniResponse {
+  oggi: string
+  fine: string
+  orizzonte_giorni: number
+  voci: PrevisioniVoce[]
+  proiezione: { entrate: number; uscite: number; netto: number }
+  per_fonte?: { fonte: string; entrate: number; uscite: number; n: number }[]
+}
+// Budget consuntivo per fonte (backend routers/budget.py): budget impostato
+// vs speso reale, finestra del mese o dell'anno per le fonti annuali.
+interface BudgetConsumoTotale {
+  budget_eur: number | null
+  speso_eur: number | null
+  residuo_eur: number | null
+  utilizzo_pct: number | null
+  stato: string
+}
+interface BudgetConsumoRiga {
+  fonte: string
+  tipo: string
+  budget_eur: number | null
+  speso_eur: number | null
+  residuo_eur: number | null
+  utilizzo_pct: number | null
+  stato: string
+}
+interface BudgetConsumoResponse {
+  anno: number
+  mese: number
+  totale: BudgetConsumoTotale
+  righe: BudgetConsumoRiga[]
+}
+// Obiettivi di risparmio (backend routers/obiettivi.py): il progresso è il
+// netto cumulato (entrate − uscite) dalla data_inizio, calcolato dal server.
+interface Obiettivo {
+  id: string
+  nome: string
+  importo_target_eur: number
+  data_inizio: string
+  data_target: string
+  note?: string | null
+  risparmiato_eur: number
+  n_movimenti: number
+  pct: number | null
+  stato: string
+}
+interface ObiettiviResponse {
+  righe: Obiettivo[]
+  n: number
+  aggiornato_a: string
+}
+// Etichette leggibili degli stati che i router inviano.
+const STATO_LABEL: Record<string, string> = {
+  senza_budget: 'senza budget',
+  sotto: 'sotto budget',
+  vicino: 'vicino al limite',
+  superato: 'superato',
+  raggiunto: 'raggiunto',
+  scaduto: 'scaduto',
+  in_corso: 'in corso',
+}
+
 function OverviewDashboard({
   onNavigate,
   daRevisionare,
@@ -3475,6 +3524,32 @@ function OverviewDashboard({
   // Scadenze dei documenti (prossima scadenza, da pagare/scadute): caricate
   // insieme all'overview; le scadute restano visibili.
   const [scadenzeRows, setScadenzeRows] = useState<ScadenzaRow[] | null>(null)
+  // Confronto multi-periodo custom: input dei periodi, raggruppamento e stato.
+  const [confrontoInput, setConfrontoInput] = useState(defaultPeriodiConfronto())
+  const [confrontoRaggruppa, setConfrontoRaggruppa] = useState<'fonte' | 'categoria'>('fonte')
+  const [confrontoDati, setConfrontoDati] = useState<ConfrontoResponse | null>(null)
+  const [confrontoLoading, setConfrontoLoading] = useState(false)
+  const [confrontoErrore, setConfrontoErrore] = useState<string | null>(null)
+  // Previsioni di liquidità: orizzonte selezionato e stato.
+  const [previsioniGiorni, setPrevisioniGiorni] = useState(90)
+  const [previsioniDati, setPrevisioniDati] = useState<PrevisioniResponse | null>(null)
+  const [previsioniLoading, setPrevisioniLoading] = useState(false)
+  const [previsioniErrore, setPrevisioniErrore] = useState<string | null>(null)
+  // Budget consuntivo: mese di riferimento (default mese corrente).
+  const [budgetAnno, setBudgetAnno] = useState(() => new Date().getFullYear())
+  const [budgetMese, setBudgetMese] = useState(() => new Date().getMonth() + 1)
+  const [budgetConsumo, setBudgetConsumo] = useState<BudgetConsumoResponse | null>(null)
+  const [budgetLoading, setBudgetLoading] = useState(false)
+  const [budgetErrore, setBudgetErrore] = useState<string | null>(null)
+  // Obiettivi di risparmio: elenco + form di creazione.
+  const [obiettiviDati, setObiettiviDati] = useState<ObiettiviResponse | null>(null)
+  const [obiettiviLoading, setObiettiviLoading] = useState(false)
+  const [obiettiviErrore, setObiettiviErrore] = useState<string | null>(null)
+  const [obiettivoNome, setObiettivoNome] = useState('')
+  const [obiettivoImporto, setObiettivoImporto] = useState('')
+  const [obiettivoData, setObiettivoData] = useState('')
+  const [obiettiviBusy, setObiettiviBusy] = useState(false)
+  const [obiettiviMsg, setObiettiviMsg] = useState<string | null>(null)
 
   const load = (refresh = false) => {
     void loadCachedJson<OverviewResponse>(
@@ -3494,6 +3569,386 @@ function OverviewDashboard({
       .then((j) => setScadenzeRows(j.righe ?? []))
       .catch(() => setScadenzeRows(null))
   }, [])
+
+  // Confronto multi-periodo custom: l'aggregazione è del server (un solo
+  // statement SQL sulla view overview); la cache client è per URL completa
+  // (periodi e raggruppa inclusi), TTL 5 minuti come le altre dashboard.
+  const caricaConfronto = (per: string, raggruppa: 'fonte' | 'categoria') => {
+    const p = per.trim()
+    if (!p) return
+    setConfrontoLoading(true)
+    setConfrontoErrore(null)
+    void ensureClientCache<ConfrontoResponse>(
+      `/api/confronto?periodi=${encodeURIComponent(p)}&raggruppa=${raggruppa}`,
+    )
+      .then((j) => setConfrontoDati(j))
+      .catch((e) => {
+        setConfrontoDati(null)
+        setConfrontoErrore(e instanceof Error ? e.message : 'errore caricamento confronto')
+      })
+      .finally(() => setConfrontoLoading(false))
+  }
+  useEffect(() => {
+    caricaConfronto(defaultPeriodiConfronto(), 'fonte')
+  }, [])
+
+  // Previsioni di liquidità: cache client per URL completa (orizzonte incluso).
+  const caricaPrevisioni = (giorni: number) => {
+    setPrevisioniLoading(true)
+    setPrevisioniErrore(null)
+    void ensureClientCache<PrevisioniResponse>(`/api/previsioni?giorni=${giorni}`)
+      .then((j) => setPrevisioniDati(j))
+      .catch((e) => {
+        setPrevisioniDati(null)
+        setPrevisioniErrore(e instanceof Error ? e.message : 'errore caricamento previsioni')
+      })
+      .finally(() => setPrevisioniLoading(false))
+  }
+
+  // Budget consuntivo per fonte del mese scelto.
+  const caricaBudgetConsumo = (anno: number, mese: number) => {
+    setBudgetLoading(true)
+    setBudgetErrore(null)
+    void ensureClientCache<BudgetConsumoResponse>(`/api/budget/consumo?anno=${anno}&mese=${mese}`)
+      .then((j) => setBudgetConsumo(j))
+      .catch((e) => {
+        setBudgetConsumo(null)
+        setBudgetErrore(e instanceof Error ? e.message : 'errore caricamento consuntivo')
+      })
+      .finally(() => setBudgetLoading(false))
+  }
+
+  // Obiettivi di risparmio (elenco con progresso aggiornato a oggi).
+  const caricaObiettivi = () => {
+    setObiettiviLoading(true)
+    setObiettiviErrore(null)
+    void ensureClientCache<ObiettiviResponse>('/api/obiettivi')
+      .then((j) => setObiettiviDati(j))
+      .catch((e) => {
+        setObiettiviDati(null)
+        setObiettiviErrore(e instanceof Error ? e.message : 'errore caricamento obiettivi')
+      })
+      .finally(() => setObiettiviLoading(false))
+  }
+  useEffect(() => {
+    caricaPrevisioni(previsioniGiorni)
+    caricaBudgetConsumo(budgetAnno, budgetMese)
+    caricaObiettivi()
+  }, [])
+
+  // Mutazioni obiettivi: la cache client della lista si rimuove e si ricarica
+  // (la cache di 5 minuti non deve mostrare l'elenco pre-mutazione).
+  const creaObiettivo = async () => {
+    const nome = obiettivoNome.trim()
+    const target = num(obiettivoImporto)
+    if (!nome || !obiettivoData || target <= 0) {
+      setObiettiviMsg('nome, importo e data target sono obbligatori')
+      return
+    }
+    setObiettiviBusy(true)
+    setObiettiviMsg(null)
+    try {
+      await apiFetch('/api/obiettivi', {
+        method: 'POST',
+        body: { nome, importo_target_eur: target, data_target: obiettivoData },
+      })
+      deleteClientCache('/api/obiettivi')
+      setObiettivoNome('')
+      setObiettivoImporto('')
+      setObiettivoData('')
+      setObiettiviMsg('obiettivo creato')
+      caricaObiettivi()
+    } catch (e) {
+      setObiettiviMsg(e instanceof Error ? e.message : 'errore creazione obiettivo')
+    } finally {
+      setObiettiviBusy(false)
+    }
+  }
+  const eliminaObiettivo = async (id: string) => {
+    setObiettiviBusy(true)
+    setObiettiviMsg(null)
+    try {
+      await apiFetch(`/api/obiettivi?id=${encodeURIComponent(id)}`, { method: 'DELETE' })
+      deleteClientCache('/api/obiettivi')
+      caricaObiettivi()
+    } catch (e) {
+      setObiettiviMsg(e instanceof Error ? e.message : 'errore eliminazione obiettivo')
+    } finally {
+      setObiettiviBusy(false)
+    }
+  }
+
+  // Voci delle previsioni: tabella ordinata per data (l'ordine è del server).
+  const renderPrevisioni = () => {
+    const pdati = previsioniDati
+    if (!pdati || !pdati.voci.length) return null
+    const pro = pdati.proiezione
+    return (
+      <>
+        <p className="hint" style={{ margin: '0.5rem 0' }}>
+          Proiezione {dateFmt(pdati.oggi)} → {dateFmt(pdati.fine)}: entrate <b>{eur(pro.entrate)}</b>{' '}
+          · uscite <b>{eur(pro.uscite)}</b> · netto <b>{eur(pro.netto)}</b>
+        </p>
+        <div className="table-wrapper">
+          <table className="bollette-table">
+            <thead>
+              <tr>
+                <th>Data</th>
+                <th>Tipo</th>
+                <th>Come</th>
+                <th>Fonte</th>
+                <th>Fornitore</th>
+                <th className="right">Importo</th>
+              </tr>
+            </thead>
+            <tbody>
+              {pdati.voci.map((v, i) => (
+                <tr key={`${v.data}-${v.fonte ?? ''}-${i}`}>
+                  <td>{dateFmt(v.data)}</td>
+                  <td>{v.tipo === 'entrata' ? 'Entrata' : 'Uscita'}</td>
+                  <td>{v.come === 'nota' ? 'nota (certa)' : 'stimata'}</td>
+                  <td>{v.fonte ?? '—'}</td>
+                  <td>{v.fornitore ?? '—'}</td>
+                  <td className="right">
+                    {v.tipo === 'entrata' ? '+' : '−'} {eur(v.importo)}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </>
+    )
+  }
+
+  // Budget consuntivo: totale complessivo + riga per fonte.
+  const renderBudgetConsumo = () => {
+    const bdati = budgetConsumo
+    if (!bdati) return null
+    const tot = bdati.totale
+    return (
+      <>
+        <p className="hint" style={{ margin: '0.5rem 0' }}>
+          Complessivo {MESI[bdati.mese - 1]} {bdati.anno}: budget{' '}
+          <b>{tot.budget_eur !== null ? eur(tot.budget_eur) : 'n.d.'}</b> · speso{' '}
+          <b>{eur(tot.speso_eur ?? 0)}</b>
+          {tot.residuo_eur !== null ? (
+            <>
+              {' '}· residuo <b>{eur(tot.residuo_eur)}</b>
+            </>
+          ) : null}{' '}
+          · utilizzo{' '}
+          <b>{tot.utilizzo_pct !== null ? `${decFmt(tot.utilizzo_pct, 1)}%` : 'n.d.'}</b> —{' '}
+          {STATO_LABEL[tot.stato] ?? tot.stato}
+        </p>
+        <div className="table-wrapper">
+          <table className="bollette-table">
+            <thead>
+              <tr>
+                <th>Fonte</th>
+                <th>Finestra</th>
+                <th className="right">Budget</th>
+                <th className="right">Speso</th>
+                <th className="right">Residuo</th>
+                <th className="right">Utilizzo</th>
+                <th>Stato</th>
+              </tr>
+            </thead>
+            <tbody>
+              {bdati.righe.map((r) => (
+                <tr key={r.fonte}>
+                  <td>{r.fonte}</td>
+                  <td>{r.tipo === 'annuale' ? 'anno' : 'mese'}</td>
+                  <td className="right">{r.budget_eur !== null ? eur(r.budget_eur) : 'n.d.'}</td>
+                  <td className="right">{r.speso_eur !== null ? eur(r.speso_eur) : 'n.d.'}</td>
+                  <td className="right">{r.residuo_eur !== null ? eur(r.residuo_eur) : '—'}</td>
+                  <td className="right">{r.utilizzo_pct !== null ? `${decFmt(r.utilizzo_pct, 1)}%` : '—'}</td>
+                  <td>{STATO_LABEL[r.stato] ?? r.stato}</td>
+                </tr>
+              ))}
+              {!bdati.righe.length && (
+                <tr>
+                  <td colSpan={7}>nessun budget né spesa nel mese</td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </>
+    )
+  }
+
+  // Obiettivi di risparmio: barra di progresso + eliminazione.
+  const renderObiettivi = () => {
+    const odati = obiettiviDati
+    if (!odati || !odati.righe.length) return null
+    return (
+      <div className="table-wrapper">
+        <table className="bollette-table">
+          <thead>
+            <tr>
+              <th>Obiettivo</th>
+              <th className="right">Target</th>
+              <th className="right">Risparmiato</th>
+              <th>Progresso</th>
+              <th>Entro</th>
+              <th>Stato</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody>
+            {odati.righe.map((o) => (
+              <tr key={o.id}>
+                <td>{o.nome}</td>
+                <td className="right">{eur(o.importo_target_eur)}</td>
+                <td className="right">{eur(o.risparmiato_eur)}</td>
+                <td style={{ minWidth: '8rem' }}>
+                  <span className="hint">{o.pct !== null ? `${decFmt(o.pct, 1)}%` : 'n.d.'}</span>
+                  <div
+                    style={{
+                      height: '0.4rem',
+                      background: 'rgba(127,127,127,.25)',
+                      borderRadius: '0.2rem',
+                      overflow: 'hidden',
+                    }}
+                  >
+                    <div
+                      style={{
+                        width: `${Math.min(100, Math.max(0, o.pct ?? 0))}%`,
+                        height: '100%',
+                        background:
+                          o.stato === 'raggiunto' ? '#3fbf7f' : o.stato === 'scaduto' ? '#e0562f' : '#36a2eb',
+                      }}
+                    />
+                  </div>
+                </td>
+                <td>{dateFmt(o.data_target)}</td>
+                <td>{STATO_LABEL[o.stato] ?? o.stato}</td>
+                <td>
+                  <button
+                    type="button"
+                    className="filter-reset"
+                    disabled={obiettiviBusy}
+                    onClick={() => void eliminaObiettivo(o.id)}
+                    aria-label={`Elimina obiettivo ${o.nome}`}
+                  >
+                    ✕
+                  </button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    )
+  }
+
+  // Tabelle del confronto (totali per periodo + breakdown voci): funzione di
+  // render locale per il narrowing TS su confrontoDati senza closure annidate.
+  // Periodo senza dati (n = 0) → 'n.d.', come il MoM/YoY: nessun 0 € inventato.
+  const renderConfronto = () => {
+    const cdati = confrontoDati
+    if (!cdati || !cdati.periodi.length) return null
+    const per = cdati.periodi
+    const prim = per[0]
+    const ult = per[per.length - 1]
+    const chiave: 'fonte' | 'categoria' = cdati.raggruppa === 'categoria' ? 'categoria' : 'fonte'
+    const val = (p: ConfrontoPeriodoPayload, campo: 'entrate' | 'uscite' | 'risparmio') =>
+      p.n > 0 ? p[campo] : null
+    const voceUscite = (p: ConfrontoPeriodoPayload, k: string): number | null =>
+      p.voci.find((v) => String(v[chiave] ?? '') === k)?.uscite ?? null
+    const chiavi: string[] = []
+    for (const p of per)
+      for (const v of p.voci) {
+        const k = String(v[chiave] ?? '')
+        if (k && !chiavi.includes(k)) chiavi.push(k)
+      }
+    chiavi.sort()
+    return (
+      <>
+        <div className="table-wrapper">
+          <table className="bollette-table">
+            <thead>
+              <tr>
+                <th></th>
+                {per.map((p) => (
+                  <th key={p.id}>{p.label}</th>
+                ))}
+                {per.length > 1 && <th className="right">Δ ultimo vs primo</th>}
+              </tr>
+            </thead>
+            <tbody>
+              {(
+                [
+                  ['Entrate', 'entrate', true],
+                  ['Uscite', 'uscite', false],
+                  ['Risparmio', 'risparmio', true],
+                ] as [string, 'entrate' | 'uscite' | 'risparmio', boolean][]
+              ).map(([label, campo, goodUp]) => (
+                <tr key={campo}>
+                  <td>{label}</td>
+                  {per.map((p) => (
+                    <td key={p.id}>{val(p, campo) === null ? 'n.d.' : eur(p[campo])}</td>
+                  ))}
+                  {per.length > 1 && (
+                    <td className="right">
+                      <Delta d={deltaEuroOpt(val(ult, campo), val(prim, campo))} goodUp={goodUp} />
+                    </td>
+                  )}
+                </tr>
+              ))}
+              <tr>
+                <td>Documenti</td>
+                {per.map((p) => (
+                  <td key={p.id}>{p.n > 0 ? p.n : 'n.d.'}</td>
+                ))}
+                {per.length > 1 && <td></td>}
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <h4 style={{ margin: '1rem 0 0.25rem' }}>
+          Uscite per {chiave} <span className="hint">Δ = ultimo periodo vs primo</span>
+        </h4>
+        <div className="table-wrapper">
+          <table className="bollette-table">
+            <thead>
+              <tr>
+                <th>{chiave === 'categoria' ? 'Categoria' : 'Fonte'}</th>
+                {per.map((p) => (
+                  <th key={p.id} className="right">
+                    {p.label}
+                  </th>
+                ))}
+                {per.length > 1 && <th className="right">Δ uscite</th>}
+              </tr>
+            </thead>
+            <tbody>
+              {chiavi.map((k) => (
+                <tr key={k}>
+                  <td>{k}</td>
+                  {per.map((p) => {
+                    const u = voceUscite(p, k)
+                    return <td key={p.id}>{u === null ? 'n.d.' : eur(u)}</td>
+                  })}
+                  {per.length > 1 && (
+                    <td className="right">
+                      <Delta d={deltaEuroOpt(voceUscite(ult, k), voceUscite(prim, k))} />
+                    </td>
+                  )}
+                </tr>
+              ))}
+              {!chiavi.length && (
+                <tr>
+                  <td colSpan={per.length + 2}>nessun dato nei periodi richiesti</td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </>
+    )
+  }
 
   const toggleAnno = (a: string) => {
     setSelAnni(selAnni.includes(a) ? selAnni.filter((v) => v !== a) : [...selAnni, a])
@@ -4399,6 +4854,175 @@ function OverviewDashboard({
             </section>
           )}
 
+          <section className="card confronto-card">
+            <div className="confronto-head">
+              <h3>
+                Confronto periodi custom{' '}
+                <span className="hint">
+                  mesi o range (YYYY-MM..YYYY-MM), fino a 4 periodi — aggregato dal server
+                </span>
+              </h3>
+              <div
+                style={{
+                  display: 'flex',
+                  gap: '0.5rem',
+                  flexWrap: 'wrap',
+                  alignItems: 'center',
+                }}
+              >
+                <input
+                  type="text"
+                  value={confrontoInput}
+                  onChange={(e) => setConfrontoInput(e.target.value)}
+                  placeholder="es. 2025-09..2025-11,2026-09"
+                  aria-label="Periodi da confrontare"
+                  style={{ flex: '1 1 14rem' }}
+                />
+                <Chip
+                  active={confrontoRaggruppa === 'fonte'}
+                  onClick={() => {
+                    setConfrontoRaggruppa('fonte')
+                    caricaConfronto(confrontoInput, 'fonte')
+                  }}
+                >
+                  Fonte
+                </Chip>{' '}
+                <Chip
+                  active={confrontoRaggruppa === 'categoria'}
+                  onClick={() => {
+                    setConfrontoRaggruppa('categoria')
+                    caricaConfronto(confrontoInput, 'categoria')
+                  }}
+                >
+                  Categoria
+                </Chip>{' '}
+                <button
+                  type="button"
+                  className="etl-btn"
+                  onClick={() => caricaConfronto(confrontoInput, confrontoRaggruppa)}
+                  disabled={confrontoLoading}
+                >
+                  {confrontoLoading ? 'Calcolo…' : 'Confronta'}
+                </button>
+              </div>
+            </div>
+            {confrontoErrore && <p className="hint">{confrontoErrore}</p>}
+            {renderConfronto()}
+          </section>
+
+          <section className="card confronto-card">
+            <div className="confronto-head">
+              <h3>
+                Previsioni di liquidità{' '}
+                <span className="hint">
+                  scadenze future certe + ricorrenze stimate dallo storico (mediana per fonte)
+                </span>
+              </h3>
+              <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
+                {[30, 60, 90, 180].map((g) => (
+                  <Chip
+                    key={g}
+                    active={previsioniGiorni === g}
+                    onClick={() => {
+                      setPrevisioniGiorni(g)
+                      caricaPrevisioni(g)
+                    }}
+                  >
+                    {g}gg
+                  </Chip>
+                ))}
+              </div>
+            </div>
+            {previsioniErrore && <p className="hint">{previsioniErrore}</p>}
+            {previsioniLoading && !previsioniDati && <p className="hint">calcolo in corso…</p>}
+            {renderPrevisioni()}
+          </section>
+
+          <section className="card confronto-card">
+            <div className="confronto-head">
+              <h3>
+                Budget vs speso{' '}
+                <span className="hint">consuntivo per fonte; le fonti annuali confrontano l'intero anno</span>
+              </h3>
+              <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
+                <Select
+                  value={budgetAnno}
+                  options={Array.from({ length: 6 }, (_, i) => {
+                    const y = new Date().getFullYear() - i
+                    return { value: y, label: String(y) }
+                  })}
+                  onChange={(v) => {
+                    const a = Number(v)
+                    setBudgetAnno(a)
+                    caricaBudgetConsumo(a, budgetMese)
+                  }}
+                  ariaLabel="Anno del consuntivo budget"
+                />{' '}
+                <Select
+                  value={budgetMese}
+                  options={MESI.map((m, i) => ({ value: i + 1, label: m }))}
+                  onChange={(v) => {
+                    const m = Number(v)
+                    setBudgetMese(m)
+                    caricaBudgetConsumo(budgetAnno, m)
+                  }}
+                  ariaLabel="Mese del consuntivo budget"
+                />
+              </div>
+            </div>
+            {budgetErrore && <p className="hint">{budgetErrore}</p>}
+            {budgetLoading && !budgetConsumo && <p className="hint">calcolo in corso…</p>}
+            {renderBudgetConsumo()}
+          </section>
+
+          <section className="card confronto-card">
+            <div className="confronto-head">
+              <h3>
+                Obiettivi di risparmio{' '}
+                <span className="hint">
+                  il progresso è il netto cumulato (entrate − uscite) dalla data di inizio
+                </span>
+              </h3>
+            </div>
+            <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
+              <input
+                type="text"
+                value={obiettivoNome}
+                onChange={(e) => setObiettivoNome(e.target.value)}
+                placeholder="nome (es. Fondo emergenza)"
+                aria-label="Nome dell'obiettivo"
+                style={{ flex: '1 1 12rem' }}
+              />
+              <input
+                type="number"
+                step="0.01"
+                value={obiettivoImporto}
+                onChange={(e) => setObiettivoImporto(e.target.value)}
+                placeholder="target €"
+                aria-label="Importo target dell'obiettivo"
+                style={{ width: '8rem' }}
+              />
+              <input
+                type="date"
+                value={obiettivoData}
+                onChange={(e) => setObiettivoData(e.target.value)}
+                aria-label="Data target dell'obiettivo"
+              />
+              <button
+                type="button"
+                className="etl-btn"
+                onClick={() => void creaObiettivo()}
+                disabled={obiettiviBusy}
+              >
+                {obiettiviBusy ? '…' : 'Aggiungi'}
+              </button>
+            </div>
+            {obiettiviMsg && <p className="hint">{obiettiviMsg}</p>}
+            {obiettiviErrore && <p className="hint">{obiettiviErrore}</p>}
+            {obiettiviLoading && !obiettiviDati && <p className="hint">caricamento…</p>}
+            {renderObiettivi()}
+          </section>
+
           <section className="grid">
             <div className="card card-wide">
               <h3>
@@ -4794,9 +5418,9 @@ function ExportPanel({
         if (!selezionate.length) throw new Error('seleziona almeno una fonte per Excel')
         const fogli: { nome: string; righe: Record<string, unknown>[] }[] = []
         for (const f of selezionate) {
-          const r = await fetch(`/api/bollette?tipo=${encodeURIComponent(f)}`)
-          const j: { header?: Record<string, unknown>[]; detail?: string } = await r.json()
-          if (!r.ok) throw new Error(j?.detail ?? `errore ${r.status}`)
+          const j = await apiFetch<{ header?: Record<string, unknown>[] }>(
+            `/api/bollette?tipo=${encodeURIComponent(f)}`,
+          )
           if (j.header?.length) {
             fogli.push({ nome: FONTE_LABELS[f] ?? f, righe: j.header })
           }
@@ -4818,9 +5442,14 @@ function ExportPanel({
 
   return (
     <div className="etl-overlay" onClick={onClose}>
-      <div className="etl-modal" onClick={(e) => e.stopPropagation()}>
+      <FocusTrap
+        className="etl-modal"
+        onEsc={onClose}
+        labelledBy="export-titolo"
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="etl-head">
-          <h2>📤 Esporta</h2>
+          <h2 id="export-titolo">📤 Esporta</h2>
           <button className="etl-close" onClick={onClose}>✕</button>
         </div>
 
@@ -4863,7 +5492,7 @@ function ExportPanel({
             {busy ? '⏳ Esportazione…' : '📥 Esporta'}
           </button>
         </div>
-      </div>
+      </FocusTrap>
     </div>
   )
 }
@@ -6885,18 +7514,8 @@ function prewarmPage(t: Tipo) {
   void ensureClientCache(`/api/budget?fonte=${t}`).catch(() => {})
 }
 
-interface AbbonamentoStato {
-  attivo?: boolean | number | null
-  scaduto?: boolean | number | null
-  motivo?: string | null
-  piano_id?: string | null
-  valido_dal?: string | null
-  valido_al?: string | null
-  stato?: string | null
-  user_auth?: boolean
-}
-
 function App() {
+  const queryClient = useQueryClient()
   // Voci della sidebar: solo le fonti attive del cliente (config nel volume
   // config/clienti, lo stesso JSON dei notebook del framework ETL).
   const [navFonti, setNavFonti] = useState<Tipo[]>(() => readNavFontiCache() ?? DEFAULT_NAV)
@@ -6904,34 +7523,29 @@ function App() {
   // la navigazione resta quella predefinita (tutte le fonti con dashboard) e
   // va segnalato all'utente.
   const [fontiFallback, setFontiFallback] = useState(false)
-  const [fontiStato, setFontiStato] = useState<FontiResponse | null>(null)
   const [fontiOpen, setFontiOpen] = useState(false)
 
-  const caricaFonti = () =>
-    fetch('/api/fonti')
-      .then((r) => {
-        if (!r.ok) throw new Error(`API error ${r.status}`)
-        return r.json()
-      })
-      .then((f: FontiResponse) => {
-        setFontiStato(f)
-        const attive = (f.fonti ?? [])
-          .filter((x) => x.dashboard)
-          .map((x) => x.fonte as Tipo)
-        setNavFonti(attive)
-        writeNavFontiCache(attive)
-      })
-      .catch((e) => {
-        console.error('Error fonti:', e)
-        // Con una lista già nota (localStorage) la navigazione resta valida:
-        // il banner avvisa solo chi non ha mai ricevuto il config del cliente.
-        if (!readNavFontiCache()) setFontiFallback(true)
-      })
+  // Fonti attive + stato piano via TanStack Query (cache con
+  // stale-while-revalidate e retry al posto dell'effetto con fetch raw).
+  const fontiQ = useFonti()
+  const fontiStato = fontiQ.data ?? null
 
+  // Derivazione della sidebar dal payload: salvata anche in localStorage così
+  // la navigazione è subito corretta al caricamento successivo.
   useEffect(() => {
-    caricaFonti()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+    const f = fontiQ.data
+    if (!f) return
+    const attive = (f.fonti ?? [])
+      .filter((x) => x.dashboard)
+      .map((x) => x.fonte as Tipo)
+    setNavFonti(attive)
+    writeNavFontiCache(attive)
+  }, [fontiQ.data])
+  useEffect(() => {
+    // Con una lista già nota (localStorage) la navigazione resta valida:
+    // il banner avvisa solo chi non ha mai ricevuto il config del cliente.
+    if (fontiQ.isError && !readNavFontiCache()) setFontiFallback(true)
+  }, [fontiQ.isError])
   const [tipo, setTipo] = useState<Tipo>('overview')
   // Remonta la dashboard attiva dopo un run ETL con nuovi dati (refresh
   // automatico: la cache backend è già invalidata per le fonti toccate)
@@ -6939,19 +7553,22 @@ function App() {
   const [etlOpen, setEtlOpen] = useState(false)
   const [revOpen, setRevOpen] = useState(false)
   const [exportOpen, setExportOpen] = useState(false)
-  const [revCount, setRevCount] = useState<number | null>(null)
   const [collapsed, setCollapsed] = useState(false)
   const [adminOpen, setAdminOpen] = useState(false)
-  const [isAdmin, setIsAdmin] = useState(false)
-  const [impersonato, setImpersonato] = useState<{
-    utente?: string | null
-    admin?: string | null
-  } | null>(null)
   const [profiloOpen, setProfiloOpen] = useState(false)
-  const [hasProfilo, setHasProfilo] = useState(false)
   const [menuOpen, setMenuOpen] = useState(false)
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
-  const [abbonamento, setAbbonamento] = useState<AbbonamentoStato | null>(null)
+
+  // Query di stato dell'app (TanStack Query): badge revisione (queryKey sul
+  // refreshTick così si ricalcola dopo un run ETL), probe admin/profilo,
+  // banner impersonazione e gate abbonamento (fail-open: errore = null).
+  // Rimpiazzano i cinque useEffect con fetch raw: cache, retry e abort
+  // automatici, nessuno stato intermedio a mano.
+  const revCount = useRevisioneCount(refreshTick).data?.n ?? null
+  const isAdmin = useAdminCheck().data ?? false
+  const impersonato = useSessione().data?.impersonato ?? null
+  const hasProfilo = useProfiloCheck().data ?? false
+  const abbonamento = useAbbonamento().data ?? null
 
   // Navigazione mobile: il menu resta un pannello a scomparsa e non scorre
   // il contenuto sotto il vetro. Escape e overlay hanno lo stesso effetto.
@@ -6968,66 +7585,22 @@ function App() {
     }
   }, [mobileMenuOpen])
 
-  // Un run ETL con nuovi dati invalida la cache lato client: la dashboard
+  // Un run ETL con nuovi dati invalida le cache lato client (clientCache per
+  // le dashboard e TanStack Query per badge/abbonamento/fonti): la dashboard
   // rimontata non deve mostrare il payload precedente.
   useEffect(() => {
-    if (refreshTick) clearClientCache()
+    if (refreshTick) {
+      clearClientCache()
+      void queryClient.invalidateQueries()
+    }
   }, [refreshTick])
 
-  // Badge "Da revisionare": documenti cur senza conferma manuale. Ricaricato
-  // anche dopo un run ETL (refreshTick) per vedere subito i nuovi documenti.
-  useEffect(() => {
-    fetch('/api/revisione')
-      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`API error ${r.status}`))))
-      .then((j: { n?: number }) => setRevCount(j.n ?? 0))
-      .catch(() => setRevCount(null))
-  }, [refreshTick])
-
-  // Sezione admin (Gestione utenti): visibile solo se l'identità è in
-  // APP_ADMINS — il backend risponde 403 altrimenti (probe leggero).
-  useEffect(() => {
-    fetch('/api/admin/check')
-      .then((r) => setIsAdmin(r.ok))
-      .catch(() => setIsAdmin(false))
-  }, [])
-
-  // Banner di impersonazione (supporto admin): visibile finché l'accesso
-  // assistito è attivo; «Termina» rimuove il cookie dedicato e torna admin.
-  useEffect(() => {
-    fetch('/api/session')
-      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(String(r.status)))))
-      .then(
-        (j: { impersonato?: { utente?: string | null; admin?: string | null } | null }) =>
-          setImpersonato(j.impersonato ?? null),
-      )
-      .catch(() => setImpersonato(null))
-  }, [])
-
-  // Profilo personale (self-service): visibile se l'utenza è mappata su un
-  // cliente (il backend risponde 403/404 altrimenti).
-  useEffect(() => {
-    fetch('/api/profilo')
-      .then((r) => setHasProfilo(r.ok))
-      .catch(() => setHasProfilo(false))
-  }, [])
-
-  // Gate abbonamento: se scaduto/non attivo l'app si blocca con un popup a
-  // tutto schermo. null (errore di rete o API non raggiungibile) NON blocca:
-  // in caso di dubbio si lascia entrare e sono le singole API a rispondere
-  // 403 come oggi (fail-open sul gate, fail-closed sui dati).
-  useEffect(() => {
-    fetch('/api/abbonamento')
-      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(String(r.status)))))
-      .then((j: AbbonamentoStato) => setAbbonamento(j))
-      .catch(() => setAbbonamento(null))
-  }, [])
+  // (Badge revisione, probe admin, sessione, profilo e gate abbonamento sono
+  // ora query TanStack — vedi useRevisioneCount/useAdminCheck/useSessione/
+  // useProfiloCheck/useAbbonamento in hooks/queries.ts.)
 
   const ricontrollaAbbonamento = () => {
-    setAbbonamento(null)
-    fetch('/api/abbonamento')
-      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(String(r.status)))))
-      .then((j: AbbonamentoStato) => setAbbonamento(j))
-      .catch(() => setAbbonamento(null))
+    void queryClient.invalidateQueries({ queryKey: ['abbonamento'] })
   }
 
   // Logout attendibile: la POST deve completare PRIMA del redirect, altrimenti
@@ -7243,6 +7816,7 @@ function App() {
         </div>
       </aside>
       <main className="content">
+        <OfflineBanner />
         {impersonato && (
           <div
             style={{
@@ -7316,14 +7890,17 @@ function App() {
         />
       )}
       {revOpen && (
-        <RevisionPanel onClose={() => setRevOpen(false)} onChanged={setRevCount} />
+        <RevisionPanel
+          onClose={() => setRevOpen(false)}
+          onChanged={() => void queryClient.invalidateQueries({ queryKey: ['revisione'] })}
+        />
       )}
       {fontiOpen && (
         <FontiPanel
           initialStato={fontiStato}
           onClose={() => setFontiOpen(false)}
           onFontiChanged={() => {
-            void caricaFonti()
+            void queryClient.invalidateQueries({ queryKey: ['fonti'] })
             setRefreshTick((t) => t + 1)
           }}
         />

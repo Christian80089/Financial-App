@@ -16,15 +16,18 @@ import hmac
 import json
 import logging
 import os
+import re
 import secrets
 import threading
 import time
-import uuid
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import (
@@ -38,11 +41,13 @@ from fastapi.responses import (
 # Livello di accesso dati: backend Databricks (default) o locale su DuckDB,
 # selezionato dalla variabile d'ambiente DATA_BACKEND (vedi backend/datasource.py).
 try:
-    from .datasource import get_client, run_query  # pacchetto backend.* (uvicorn backend.main:app)
+    from .datasource import QueryTimeoutError, get_client, run_query  # pacchetto backend.* (uvicorn backend.main:app)
     from .login_page import _LOGIN_PAGE_HTML
+    from . import redis_store
 except ImportError:
-    from datasource import get_client, run_query  # import come modulo top-level
+    from datasource import QueryTimeoutError, get_client, run_query  # import come modulo top-level
     from login_page import _LOGIN_PAGE_HTML
+    import redis_store
 
 # --- Logging Setup ---
 logging.basicConfig(
@@ -52,17 +57,56 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
-def _internal_error(context: str, exc: Exception) -> HTTPException:
-    """500 generico con error id correlabile ai log (no dettagli SQL/interni al client)."""
-    err_id = uuid.uuid4().hex[:12]
-    logger.exception("%s (error_id=%s)", context, err_id)
-    return HTTPException(status_code=500, detail=f"errore interno (id {err_id})")
+# _internal_error è spostata in backend/services/common.py: helper condiviso
+# con i routers estratti, per evitare la dipendenza circolare main <-> routers.
+try:
+    from .services.common import _internal_error  # pacchetto backend.* (uvicorn backend.main:app)
+except ImportError:
+    from services.common import _internal_error  # import come modulo top-level
 
 app = FastAPI(title="Dashboard Finanze: Bollette Luce, Gas, Acqua, TARI, Condominio, Costi ACI, Stipendio ed Estratti Conto")
 
 # Compressione HTTP delle risposte JSON: l'overview non compressa pesa ~1.3 MB
 # (2124 righe) e domina i tempi di rete di refresh e cambio pagina.
 app.add_middleware(GZipMiddleware, minimum_size=1024)
+
+
+# --- Errori distinguibili per famiglia: validazione (422), autorizzazione
+# (403, restituiti dalle singole rotte), rate limit (429 con attesa_sec, vedi
+# _rate_limit), disponibilità (503, query/datasource). Il body resta
+# {"detail": ...} come le altre risposte: il frontend (lib/api.ts) legge il
+# messaggio da detail stringa o {msg}. ---
+@app.exception_handler(RequestValidationError)
+async def _validation_error_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+    campi = [
+        f"{'.'.join(str(p) for p in err.get('loc', []) if str(p) not in ('body', 'query'))}"
+        f": {err.get('msg', 'non valido')}"
+        for err in exc.errors()
+    ]
+    return JSONResponse(
+        status_code=422,
+        content={
+            "detail": {
+                "tipo": "validazione",
+                "msg": "dati non validi: " + "; ".join(campi[:5]),
+                "campi": campi,
+            }
+        },
+    )
+
+
+@app.exception_handler(QueryTimeoutError)
+async def _query_timeout_handler(request: Request, exc: QueryTimeoutError) -> JSONResponse:
+    logger.warning("Query oltre il timeout: %s", exc)
+    return JSONResponse(
+        status_code=503,
+        content={
+            "detail": {
+                "tipo": "disponibilita",
+                "msg": "dati momentaneamente non disponibili (query troppo lenta): riprova tra poco",
+            }
+        },
+    )
 
 # --- Autenticazione HTTP: piattaforma (default) o utenti da tabella ---
 # Su Databricks Apps l'autenticazione è già gestita dalla piattaforma (OAuth):
@@ -91,6 +135,22 @@ _user_cache: dict[str, Any] = {"ts": 0.0, "users": {}}
 # Cache dei login riusciti (5 min): il verify PBKDF2 costa ~100ms di CPU e il
 # browser reinvia le credenziali Basic a ogni richiesta (anche i file statici).
 _auth_cache: dict[tuple[str, str], float] = {}
+
+# Dimensione massima delle cache in memoria: le entry scadono per TTL ma il
+# numero di chiavi non era limitato (cache per cliente/utente/identity cresceva
+# senza tetto tra i riavvii del processo). _cache_put impone il limite con
+# evizione della chiave meno recente (riscrivere una chiave ne rinfresca la
+# posizione); le letture restano dirette, senza lock.
+_CACHE_MAX_ENTRIES = max(16, int(os.environ.get("APP_CACHE_MAX_ENTRIES", "512")))
+
+
+def _cache_put(cache: dict, key, value) -> None:
+    """Scrive in una cache in memoria con tetto di dimensione (APP_CACHE_MAX_ENTRIES)."""
+    if key in cache:
+        cache.pop(key, None)
+    cache[key] = value
+    while len(cache) > _CACHE_MAX_ENTRIES:
+        cache.pop(next(iter(cache)), None)
 
 
 def _hash_password(password: str) -> str:
@@ -150,7 +210,7 @@ def _check_user_credentials(username: str, password: str) -> bool:
     if hit is not None and now - hit < _USER_CACHE_TTL:
         return True
     if _verify_password(password, _utenti_auth().get(user)):
-        _auth_cache[key] = now
+        _cache_put(_auth_cache, key, now)
         if len(_auth_cache) > 512:  # rasatura: tiene solo login recenti
             cutoff = now - _USER_CACHE_TTL
             for k in [k for k, t in _auth_cache.items() if t < cutoff]:
@@ -162,9 +222,14 @@ def _check_user_credentials(username: str, password: str) -> bool:
 # --- Sessioni (pagina di login, modalità APP_USER_AUTH=table) ---
 # Cookie firmato HMAC: payload base64url + firma. Il token è vincolato
 # all'hash della password (fingerprint): ruotare o revocare la password
-# invalida anche le sessioni già emesse. TTL 7 giorni.
+# invalida anche le sessioni già emesse. TTL configurabile via env
+# (APP_SESSION_TTL_HOURS, default 24h; in precedenza era fisso 7 giorni:
+# un TTL corto limita la finestra d'uso di un token rubato, dato che non
+# esiste revoca server-side — nessuno store centralizzato delle sessioni).
+# Per una gestione completa (revoca immediata, elenco sessioni attive,
+# "esci ovunque") serve uno store distribuito tipo Redis.
 _SESSION_COOKIE = "app_session"
-_SESSION_TTL = 7 * 24 * 3600
+_SESSION_TTL = max(1, int(os.environ.get("APP_SESSION_TTL_HOURS", "24"))) * 3600
 # Segreto di firma: da env (stabile, sopravvive ai riavvii) o casuale per
 # processo (i login si perdono a ogni riavvio del container).
 _SESSION_SECRET = os.environ.get("APP_SESSION_SECRET") or secrets.token_hex(32)
@@ -176,15 +241,23 @@ def _hash_fingerprint(stored: str) -> str:
 
 
 def _session_token(user: str, fingerprint: str) -> str:
-    """Token di sessione firmato: base64url(payload).hmac."""
+    """Token di sessione firmato: base64url(payload).hmac.
+
+    Il payload include un id di sessione (jti): con Redis attivo
+    (REDIS_URL) la sessione è anche registrata server-side con TTL e il
+    logout la revoca davvero; senza Redis vale la sola firma HMAC
+    (comportamento pre-Redis, nessun registro distribuito).
+    """
+    jti = secrets.token_hex(8)
     payload = json.dumps(
-        {"u": user, "h": fingerprint, "t": int(time.time())},
+        {"u": user, "h": fingerprint, "t": int(time.time()), "j": jti},
         separators=(",", ":"),
     )
     body = base64.urlsafe_b64encode(payload.encode("utf-8")).decode("ascii")
     sig = hmac.new(
         _SESSION_SECRET.encode("utf-8"), body.encode("ascii"), hashlib.sha256
     ).hexdigest()
+    redis_store.session_register(user, jti, _SESSION_TTL)
     return f"{body}.{sig}"
 
 
@@ -225,6 +298,15 @@ def _session_identity(request: Request, cookie: str = _SESSION_COOKIE) -> str | 
         stored = _utenti_auth().get(user)
         if not stored or _hash_fingerprint(stored) != fp:
             return None  # password ruotata/revocata: sessione invalidata
+        if cookie == _SESSION_COOKIE and redis_store.enabled():
+            # Con Redis la sessione deve risultare anche nel registro
+            # server-side (revocabile al logout). Token senza jti (emessi
+            # pre-Redis) o revocati → None: un re-login una tantum al primo
+            # deploy con Redis. Il cookie di impersonazione (4 ore,
+            # fingerprint-bound) resta fuori dal registro.
+            jti = str(payload.get("j", ""))
+            if not jti or not redis_store.session_active(user, jti):
+                return None
         return user
     except Exception:
         return None
@@ -239,7 +321,17 @@ async def optional_basic_auth(request: Request, call_next):
         # rifiutati: fuori dalla piattaforma chiunque può fingersi un altro
         # utente. Senza login: pagina /login per il browser, 401 JSON per le
         # API (nessun WWW-Authenticate, così il browser non apre il popup).
+        # Anti-CSRF: mutazioni (POST/PUT/PATCH/DELETE) con Origin/Referer di
+        # un altro host → 403. Vale anche per /api/login (login CSRF).
+        if request.method in _UNSAFE_METHODS and not _same_origin(request):
+            return JSONResponse(
+                {"detail": "richiesta cross-origin non consentita"}, status_code=403
+            )
         if request.url.path in ("/login", "/api/login", "/api/logout"):
+            return await call_next(request)
+        # Probe di orchestrazione (Docker HEALTHCHECK, load balancer): senza
+        # autenticazione, così i check non dipendono dalle credenziali.
+        if request.url.path in ("/healthz", "/readyz"):
             return await call_next(request)
         forwarded = (b"x-forwarded-preferred-username", b"x-forwarded-email")
         request.scope["headers"] = [
@@ -294,6 +386,9 @@ async def optional_basic_auth(request: Request, call_next):
             request.scope["headers"] = request.scope["headers"] + [
                 (b"x-forwarded-preferred-username", identity.encode("utf-8"))
             ]
+        return await call_next(request)
+    # Probe di orchestrazione (Docker HEALTHCHECK): senza autenticazione.
+    if request.url.path in ("/healthz", "/readyz"):
         return await call_next(request)
     if APP_USERNAME and APP_PASSWORD:
         header = request.headers.get("authorization", "")
@@ -615,6 +710,17 @@ def _detail_sql(tipo: str, tipi: dict[str, dict] | None = None, ctx: dict[str, A
 
 # Cache per tipo degli ultimi risultati caricati (TTL CACHE_TTL_SECONDS).
 # L'accesso dati è in backend/datasource.py (Databricks o DuckDB locale).
+#
+# NOTA SCALABILITÀ: tutte le cache di questo processo (_bollette_cache,
+# _cliente_cache, _identity_cache, _user_cache, _auth_cache, _health_cache,
+# _refresh_log, _rate_limit, _ETL_RUN_*, _FONTI_LOCKS) vivono nella memoria
+# della SINGOLA istanza. Con più repliche: cache dati duplicate (solo
+# spreco), ma limiti (rate limiting, refresh quota) azzerati per replica e
+# ownership dei run ETL (_ETL_RUN_CTX) persa tra istanze. Prima di scalare
+# orizzontalmente: sessioni, rate limiting e stato run ETL sono già su Redis
+# quando REDIS_URL è impostata (backend/redis_store.py); restano in memoria
+# solo le cache DATI (opzionale migrarle: si duplicano per replica, ma non
+# si corrompono — l'invalidazione mutata semplicemente non è globale).
 _bollette_cache: dict[str, dict[str, Any]] = {}
 
 # Cache breve (60s) dei GET "piccoli" richiesti a ogni caricamento pagina
@@ -638,7 +744,7 @@ def _api_cache_get(key: str) -> dict[str, Any] | None:
 
 
 def _api_cache_put(key: str, data: dict[str, Any]) -> None:
-    _bollette_cache[key] = {"ts": time.time(), "data": data}
+    _cache_put(_bollette_cache, key, {"ts": time.time(), "data": data})
 
 
 def _api_cache_invalidate(cliente_id: str, *chiavi: str) -> None:
@@ -704,6 +810,43 @@ def _register_refresh(user: str) -> dict[str, int]:
     }
 
 
+# --- Rate limiting (anti brute-force) ---
+# Limiter a finestra mobile IN MEMORIA: protegge login, cambio/reset
+# password e lanci ETL da tentativi ripetuti nella singola istanza.
+# NON è persistente né condiviso tra repliche: per quello serve uno store
+# distribuito (Redis o equivalente), da introdurre prima di scalare
+# orizzontalmente. Chiave tipica: "login:ip:<ip>" / "login:u:<ip>:<user>".
+_RATE_LOG: dict[str, list[float]] = {}
+_RATE_LOG_GUARD = threading.Lock()
+
+
+def _rate_limit(key: str, limit: int, window: float) -> int:
+    """Registra un tentativo e restituisce l'attesa in secondi (0 = ammesso).
+
+    Con Redis attivo (REDIS_URL) il conteggio è distribuito e persistente
+    (vale su tutte le repliche, sopravvive ai riavvii); altrimenti finestra
+    mobile in memoria della singola istanza.
+    """
+    attesa = redis_store.rate_limit(key, limit, window)
+    if attesa is not None:
+        return attesa
+    now = time.time()
+    with _RATE_LOG_GUARD:
+        eventi = [t for t in _RATE_LOG.get(key, []) if now - t < window]
+        _RATE_LOG[key] = eventi
+        if len(eventi) < limit:
+            eventi.append(now)
+            return 0
+        return max(1, int(window - (now - eventi[0])))
+
+
+def _client_ip(request: Request) -> str:
+    """IP del client (dietro il reverse proxy dell'hosting, best effort)."""
+    forwarded = request.headers.get("x-forwarded-for", "")
+    ip = forwarded.split(",")[0].strip()
+    return ip or (request.client.host if request.client else "sconosciuto")
+
+
 # --- Multi-cliente: clienti, piani, abbonamenti e config fonti da tabelle ---
 # Fonte autoritativa dell'app = schema config di Unity Catalog:
 #   clienti (1 riga = 1 cliente, con il suo uc_catalog Databricks),
@@ -725,6 +868,55 @@ _IDENTITY_CACHE_TTL = 60
 def _esc_sql(value: Any) -> str:
     """Apici raddoppiati per l'interpolazione sicura dei valori nei SQL."""
     return str(value).replace("'", "''")
+
+
+# --- Audit trail (append-only, best-effort) ---
+# Eventi di sicurezza e mutazioni (login/logout, cambio/reset password,
+# lanci ETL, azioni admin, revisioni, fonti) scritti su una tabella
+# append-only {STAGING_SCHEMA}.audit_log, creata al primo utilizzo se il
+# principal dell'app ne ha il diritto; altrimenti l'audit degrada sui log
+# di piattaforma (un fallimento di audit NON blocca mai la richiesta).
+# Scritture asincrone su un worker dedicato: zero latenza sulla risposta.
+# Append-only per convenzione: la retention (cancellazione a finestra)
+# va imposta con un job esterno programmato, NON dall'app.
+_AUDIT_TABLE = f"{STAGING_SCHEMA}.audit_log"
+_audit_state: dict[str, Any] = {"created": False, "broken": False}
+_AUDIT_EX = ThreadPoolExecutor(max_workers=1, thread_name_prefix="audit")
+
+
+def _audit(utente: str, azione: str, cliente_id: str = "",
+           dettaglio: str = "", ip: str = "") -> None:
+    """Registra un evento di audit (asincrono, non bloccante)."""
+    riga = (
+        f"INSERT INTO {_AUDIT_TABLE} "
+        f"(event_time, utente, azione, cliente_id, dettaglio, ip) VALUES "
+        f"(current_timestamp(), '{_esc_sql(utente)}', '{_esc_sql(azione)}', "
+        f"'{_esc_sql(cliente_id)}', '{_esc_sql(str(dettaglio)[:500])}', '{_esc_sql(ip)}')"
+    )
+
+    def _write() -> None:
+        if _audit_state["broken"]:
+            return
+        try:
+            if not _audit_state["created"]:
+                run_query(
+                    f"CREATE TABLE IF NOT EXISTS {_AUDIT_TABLE} ("
+                    f"event_time TIMESTAMP, utente STRING, azione STRING, "
+                    f"cliente_id STRING, dettaglio STRING, ip STRING)"
+                )
+                _audit_state["created"] = True
+            run_query(riga)
+        except Exception:
+            # Prima scrittura fallita (es. CREATE non consentito): audit su
+            # log di piattaforma per il resto della vita del processo.
+            _audit_state["broken"] = True
+            logger.warning(
+                "Audit su tabella disabilitato (audit_log non scrivibile: %s); "
+                "restano i log dell'app",
+                azione, exc_info=True,
+            )
+
+    _AUDIT_EX.submit(_write)
 
 
 def _utente_bloccato(identita: str) -> bool:
@@ -810,7 +1002,7 @@ def _ctx_cliente(request: Request, refresh: bool = False) -> dict[str, Any]:
           LIMIT 1
         """)
         c = rows[0] if rows else {}
-        _identity_cache[user] = {"ts": now, "row": c}
+        _cache_put(_identity_cache, user, {"ts": now, "row": c})
     if c:
         if c.get("bloccato_at"):
             raise HTTPException(
@@ -877,7 +1069,7 @@ def _ctx_cliente(request: Request, refresh: bool = False) -> dict[str, Any]:
         "max_fonti": max_fonti,
         "fonti_eccessive": fonti_eccessive,
     }
-    _cliente_cache[cliente_id] = {"ts": now, "ctx": ctx}
+    _cache_put(_cliente_cache, cliente_id, {"ts": now, "ctx": ctx})
     return ctx
 
 
@@ -1068,6 +1260,8 @@ def toggle_fonte(request: Request, payload: dict[str, Any]):
         _api_cache_invalidate(cliente_id, "fonti")
         for k in [k for k in _bollette_cache if k.startswith(f"{cliente_id}:")]:
             _bollette_cache.pop(k, None)
+    _audit(_request_user(request), "fonte_toggle", cliente_id,
+           dettaglio=f"{fonte}={'on' if attiva else 'off'}", ip=_client_ip(request))
     return {"fonte": fonte, "attiva": attiva, "non_cambiata": False}
 
 
@@ -1221,205 +1415,6 @@ def get_overview(request: Request, refresh: bool = False):
     return payload
 
 
-# --- Export Excel/PDF delle righe filtrate fornite dal frontend ---
-
-
-def _fogli_da_payload(payload: dict[str, Any]) -> tuple[str, list[tuple[str, list[dict[str, Any]]]]]:
-    """Normalizza il payload retrocompatibile {righe,nome} o {fogli,nome}."""
-    def _foglio_valido(f: Any) -> bool:
-        rg = f.get("righe") if isinstance(f, dict) else None
-        return (
-            isinstance(rg, list)
-            and bool(rg)
-            and isinstance(rg[0], dict)
-            and all(isinstance(r, dict) for r in rg[:10])
-        )
-
-    nome_raw = str(payload.get("nome") or "export")
-    nome = "".join(c if (c.isalnum() or c in "-_") else "_" for c in nome_raw)[:40] or "export"
-    fogli_raw = payload.get("fogli")
-    if isinstance(fogli_raw, list) and fogli_raw:
-        if not all(_foglio_valido(f) for f in fogli_raw):
-            raise HTTPException(
-                status_code=400,
-                detail="payload non valido: ogni foglio richiede 'nome' e 'righe' non vuote di oggetti",
-            )
-        fogli: list[tuple[str, list[dict[str, Any]]]] = [
-            (str(f.get("nome") or "foglio"), f["righe"]) for f in fogli_raw
-        ]
-    else:
-        righe = payload.get("righe")
-        if (
-            not isinstance(righe, list)
-            or not righe
-            or not isinstance(righe[0], dict)
-            or not all(isinstance(r, dict) for r in righe[:10])
-        ):
-            raise HTTPException(status_code=400, detail="payload non valido: serve 'righe' non vuoto di oggetti")
-        fogli = [(nome, righe)]
-    if sum(len(rg) for _, rg in fogli) > 5000:
-        raise HTTPException(status_code=400, detail="troppo grande: massimo 5000 righe per esportazione")
-    return nome, fogli
-
-
-@app.post("/api/export/xlsx")
-def export_xlsx(payload: dict[str, Any]):
-    """Esporta in .xlsx le righe fornite dal frontend (foglio singolo o multi).
-
-    Due forme retrocompatibili:
-    - {righe, nome}: un foglio singolo (export dalla tabella overview).
-    - {fogli: [{nome, righe}, ...], nome}: un foglio per voce — usato dal
-      pannello di export (un foglio per fonte selezionata).
-    L'endpoint non interroga il warehouse: serializza e risponde con il file.
-    Le celle testuali che iniziano con = + - @ sono forzate a testo (data_type
-    's') per evitare che Excel le esegua come formule all'apertura del file.
-    """
-    nome, fogli = _fogli_da_payload(payload)
-    try:
-        import io
-
-        from openpyxl import Workbook
-        from openpyxl.styles import Font
-        from openpyxl.utils import get_column_letter
-    except Exception as exc:
-        raise _internal_error("Libreria openpyxl non disponibile", exc)
-
-    wb = Workbook()
-    wb.remove(wb.active)
-
-    def _scrivi_foglio(ws: Any, righe: list[dict[str, Any]]) -> None:
-        colonne = list(righe[0].keys())
-        ws.append(colonne)
-        for idx in range(1, len(colonne) + 1):
-            ws.cell(row=1, column=idx).font = Font(bold=True)
-        for r in righe:
-            ws.append([r.get(c) for c in colonne])
-        # Guardia formula-injection: i valori testuali che iniziano con = + - @
-        # restano testo, non formule eseguibili all'apertura del file.
-        pericolosi = ("=", "+", "-", "@")
-        for r_idx, r in enumerate(righe, start=2):
-            for c_idx, col in enumerate(colonne, start=1):
-                v = r.get(col)
-                if isinstance(v, str) and v[:1] in pericolosi:
-                    ws.cell(row=r_idx, column=c_idx).data_type = "s"
-        # Larghezza colonne: tra 10 e 40, stimata sulle prime 200 righe
-        for c_idx, col in enumerate(colonne, start=1):
-            campione = [len(str(r.get(col) or "")) for r in righe[:200]]
-            larghezza = max([len(str(col))] + campione) + 2
-            ws.column_dimensions[get_column_letter(c_idx)].width = min(40, max(10, larghezza))
-
-    # Titoli foglio: i caratteri vietati da Excel ([]:*?\/) diventano _, il
-    # titolo è troncato a 31 caratteri e reso univo se più fonti collidono.
-    usati: set[str] = set()
-    for titolo, righe in fogli:
-        base = "".join(c if c not in "[]:*?\\/" else "_" for c in str(titolo))[:31] or "foglio"
-        titolo_ok = base
-        n = 1
-        while titolo_ok in usati:
-            suffix = f"_{n}"
-            titolo_ok = base[: 31 - len(suffix)] + suffix
-            n += 1
-        usati.add(titolo_ok)
-        _scrivi_foglio(wb.create_sheet(title=titolo_ok), righe)
-
-    out = io.BytesIO()
-    wb.save(out)
-    filename = f"{nome}-{datetime.now().strftime('%Y%m%d-%H%M')}.xlsx"
-    logger.info(
-        "Export xlsx %s: %d fogli, %d righe totali",
-        filename, len(fogli), sum(len(rg) for _, rg in fogli),
-    )
-    return Response(
-        content=out.getvalue(),
-        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
-    )
-
-
-def _bytes_pdf(nome: str, fogli: list[tuple[str, list[dict[str, Any]]]]) -> bytes:
-    """Un PDF landscape, con una sezione impaginata per fonte."""
-    import io
-    from xml.sax.saxutils import escape
-
-    from reportlab.lib.pagesizes import A4, landscape
-    from reportlab.lib.styles import getSampleStyleSheet
-    from reportlab.platypus import PageBreak, Paragraph, SimpleDocTemplate, Table, TableStyle
-
-    out = io.BytesIO()
-    doc = SimpleDocTemplate(
-        out, pagesize=landscape(A4), leftMargin=20, rightMargin=20,
-        topMargin=30, bottomMargin=20,
-    )
-    styles = getSampleStyleSheet()
-    titolo = styles["Title"]
-    cella = styles["BodyText"]
-    cella.fontSize = 7
-    cella.leading = 9
-    flow = []
-    for idx, (fonte, righe) in enumerate(fogli):
-        if idx:
-            flow.append(PageBreak())
-        flow.append(Paragraph(f"Esportazione {escape(nome)} · {escape(fonte)}", titolo))
-        colonne = list(righe[0].keys())
-        corpo = [[Paragraph(escape(str(c)), cella) for c in colonne]]
-        for r in righe:
-            corpo.append([
-                Paragraph(escape(str(r.get(c) if r.get(c) is not None else "")), cella)
-                for c in colonne
-            ])
-        larghezza = (landscape(A4)[0] - 40) / max(len(colonne), 1)
-        tabella = Table(corpo, repeatRows=1, colWidths=[larghezza] * len(colonne))
-        tabella.setStyle(TableStyle([
-            ("BACKGROUND", (0, 0), (-1, 0), "#E8EEF7"),
-            ("GRID", (0, 0), (-1, -1), 0.25, "#BBBBBB"),
-            ("VALIGN", (0, 0), (-1, -1), "TOP"),
-            ("TOPPADDING", (0, 0), (-1, -1), 2),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
-        ]))
-        flow.append(tabella)
-    doc.build(flow)
-    return out.getvalue()
-
-
-@app.post("/api/export/pdf")
-def export_pdf(payload: dict[str, Any]):
-    """Esporta le stesse righe del pannello in un PDF impaginato."""
-    nome, fogli = _fogli_da_payload(payload)
-    try:
-        pdf = _bytes_pdf(nome, fogli)
-    except Exception as exc:
-        raise _internal_error("Generazione PDF non riuscita", exc)
-    filename = f"{nome}-{datetime.now().strftime('%Y%m%d-%H%M')}.pdf"
-    logger.info("Export pdf %s: %d sezioni, %d righe", filename, len(fogli), sum(len(r) for _, r in fogli))
-    return Response(content=pdf, media_type="application/pdf",
-                    headers={"Content-Disposition": f'attachment; filename="{filename}"'})
-
-
-@app.post("/api/export/bundle")
-def export_bundle(payload: dict[str, Any]):
-    """Un clic, un ZIP: Excel (un foglio per fonte) + PDF (una sezione per fonte)."""
-    import io
-    import zipfile
-
-    nome, fogli = _fogli_da_payload(payload)
-    try:
-        xlsx = export_xlsx(dict(payload, nome=nome))
-        pdf = _bytes_pdf(nome, fogli)
-        out = io.BytesIO()
-        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
-            timestamp = datetime.now().strftime("%Y%m%d-%H%M")
-            z.writestr(f"{nome}-{timestamp}.xlsx", xlsx.body)
-            z.writestr(f"{nome}-{timestamp}.pdf", pdf)
-        filename = f"{nome}-{timestamp}.zip"
-        logger.info("Export bundle %s: %d fonti, %d righe", filename, len(fogli), sum(len(r) for _, r in fogli))
-        return Response(content=out.getvalue(), media_type="application/zip",
-                        headers={"Content-Disposition": f'attachment; filename="{filename}"'})
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise _internal_error("Generazione bundle non riuscita", exc)
-
-
 @app.get("/api/refresh-quota")
 async def get_refresh_quota(request: Request):
     """Quota residua dei refresh manuali (5 ogni 30 minuti per utente).
@@ -1447,13 +1442,15 @@ ETL_JOB_ID = int(os.environ.get("ETL_JOB_ID", "854037408981558"))
 # Snapshot pre-run delle raw delle fonti avviate (n. documenti + ultimo
 # ingested_at): a fine run il confronto dice a quali fonti sono arrivati
 # davvero nuovi dati, e solo quelle vengono rifrescate.
-_ETL_RUN_SNAPSHOTS: dict[int, dict[str, tuple[int, str] | None]] = {}
+_ETL_RUN_SNAPSHOTS: dict[int, dict[str, list[int | str] | None]] = {}
 _ETL_RUN_CTX: dict[int, dict[str, Any]] = {}
 _ETL_RUN_NEW_DATA: dict[int, list[str]] = {}
 
 
-def _fonte_fingerprint(fonte: str, ctx: dict[str, Any]) -> tuple[int, str] | None:
-    """Fingerprint della raw di una fonte del cliente: n. doc + ultimo ingested_at."""
+def _fonte_fingerprint(fonte: str, ctx: dict[str, Any]) -> list[int | str] | None:
+    """Fingerprint della raw di una fonte del cliente: n. doc + ultimo
+    ingested_at. Lista (non tuple): il confronto resta corretto anche dopo
+    il roundtrip JSON dello snapshot su Redis."""
     raw_table = (ctx["fonti"].get(fonte) or {}).get("raw_table")
     if not raw_table:
         return None
@@ -1466,7 +1463,7 @@ def _fonte_fingerprint(fonte: str, ctx: dict[str, Any]) -> tuple[int, str] | Non
         if not rows:
             return None
         r = rows[0]
-        return (int(r["n"]), str(r["ultimo"]))
+        return [int(r["n"]), str(r["ultimo"])]
     except Exception:
         logger.warning("Fingerprint non calcolabile per la fonte '%s'", fonte, exc_info=True)
         return None
@@ -1480,6 +1477,14 @@ def _enum_val(v):
 def start_etl_run(request: Request, payload: dict[str, Any]):
     """Lancia il job 'Framework ETL finanze' (01→02→03) sulle fonti scelte."""
     ctx = _ctx_cliente(request)
+    # Rate limit: 3 lanci ogni 15 minuti per cliente (oltre al limite
+    # documenti/mese del piano), per non martellare il job Databricks.
+    attesa = _rate_limit(f"etl:{ctx['cliente_id']}", 3, 15 * 60)
+    if attesa:
+        raise HTTPException(
+            status_code=429,
+            detail=f"troppi lanci ETL: riprovare tra {attesa} secondi",
+        )
     fonti = payload.get("fonti") or []
     if not isinstance(fonti, list) or not fonti:
         raise HTTPException(status_code=400, detail="specificare almeno una fonte in 'fonti'")
@@ -1522,7 +1527,15 @@ def start_etl_run(request: Request, payload: dict[str, Any]):
     _ETL_RUN_SNAPSHOTS[resp.run_id] = snap
     _ETL_RUN_CTX[resp.run_id] = ctx
     _ETL_RUN_NEW_DATA.pop(resp.run_id, None)
+    # Con Redis lo stato del run (ownership ctx + snapshot) è condiviso tra
+    # repliche e sopravvive ai riavvii del processo (TTL 24h).
+    redis_store.etl_save(resp.run_id, ctx, snap)
     logger.info("Job ETL %s lanciato (fonti: %s) → run %s", ETL_JOB_ID, ",".join(fonti), resp.run_id)
+    _audit(
+        _request_user(request), "etl_run", ctx["cliente_id"],
+        dettaglio=f"job={ETL_JOB_ID} run={resp.run_id} fonti={','.join(fonti)}",
+        ip=_client_ip(request),
+    )
     return {"run_id": resp.run_id}
 
 
@@ -1534,8 +1547,18 @@ _TASK_LABELS = {
 
 
 @app.get("/api/etl/runs/{run_id}")
-def get_etl_run(run_id: int):
-    """Stato di un run del job ETL: fasi (notebook), progresso e stato complessivo."""
+def get_etl_run(run_id: int, request: Request):
+    """Stato di un run del job ETL: fasi (notebook), progresso e stato complessivo.
+
+    Ownership: il run deve essere stato lanciato dall'app (POST
+    /api/etl/runs) PER IL CLIENTE dell'identità autenticata. Run di altri
+    clienti o run avviati fuori dall'app rispondono 404, senza rivelare
+    nemmeno la loro esistenza (e senza toccarne le cache).
+    """
+    ctx = _ctx_cliente(request)
+    ctx_run = redis_store.etl_ctx(run_id) or _ETL_RUN_CTX.get(run_id)
+    if ctx_run is None or ctx_run.get("cliente_id") != ctx["cliente_id"]:
+        raise HTTPException(status_code=404, detail=f"run non trovato: {run_id}")
     try:
         run = get_client().jobs.get_run(run_id=run_id)
     except Exception as exc:
@@ -1561,12 +1584,12 @@ def get_etl_run(run_id: int):
     # così le pagine colpite rileggono i dati nuovi senza refresh manuale né
     # consumo di quota.
     new_data: list[str] | None = None
-    if result_state == "SUCCESS" and run_id in _ETL_RUN_SNAPSHOTS:
-        if run_id in _ETL_RUN_NEW_DATA:
-            new_data = _ETL_RUN_NEW_DATA[run_id]
-        else:
-            snap = _ETL_RUN_SNAPSHOTS[run_id]
-            ctx_run = _ETL_RUN_CTX.get(run_id) or {}
+    snap = redis_store.etl_snap(run_id) or _ETL_RUN_SNAPSHOTS.get(run_id)
+    if result_state == "SUCCESS" and snap is not None:
+        new_data = redis_store.etl_newdata_get(run_id)
+        if new_data is None:
+            new_data = _ETL_RUN_NEW_DATA.get(run_id)
+        if new_data is None:
             cliente = ctx_run.get("cliente_id", "sconosciuto")
             new_data = [
                 fonte
@@ -1574,10 +1597,12 @@ def get_etl_run(run_id: int):
                 if prima is not None and ctx_run and _fonte_fingerprint(fonte, ctx_run) != prima
             ]
             _ETL_RUN_NEW_DATA[run_id] = new_data
+            redis_store.etl_newdata_set(run_id, new_data)
             for fonte in new_data:
                 _bollette_cache.pop(f"{cliente}:{fonte}", None)
             if new_data:
                 _bollette_cache.pop(f"{cliente}:overview", None)
+                _invalidate_analisi(cliente)
                 _api_cache_invalidate(cliente, "revisione", "scadenze")
             logger.info("Run %s completato: nuovi dati in [%s]", run_id, ", ".join(new_data) or "nessuna fonte")
     return {
@@ -1777,8 +1802,11 @@ def conferma_revisione(request: Request, payload: dict[str, Any]):
     for _bk, fo, _fp in val:
         _bollette_cache.pop(f"{ctx['cliente_id']}:{fo}", None)
     _bollette_cache.pop(f"{ctx['cliente_id']}:overview", None)
+    _invalidate_analisi(ctx["cliente_id"])
     _api_cache_invalidate(ctx["cliente_id"], "revisione", "scadenze")
     logger.info("Confermate %d revisioni (utente=%s)", len(val), user)
+    _audit(user, "revisione_conferma", ctx["cliente_id"],
+           dettaglio=f"{len(val)} documenti", ip=_client_ip(request))
     return {"confermati": len(val)}
 
 
@@ -1837,8 +1865,11 @@ def rigetta_revisione(request: Request, payload: dict[str, Any]):
     for _bk, fo, _fp in val:
         _bollette_cache.pop(f"{ctx['cliente_id']}:{fo}", None)
     _bollette_cache.pop(f"{ctx['cliente_id']}:overview", None)
+    _invalidate_analisi(ctx["cliente_id"])
     _api_cache_invalidate(ctx["cliente_id"], "revisione", "scadenze")
     logger.info("Rigettate %d revisioni (utente=%s)", len(val), user)
+    _audit(user, "revisione_rigetta", ctx["cliente_id"],
+           dettaglio=f"{len(val)} documenti", ip=_client_ip(request))
     return {"rigettati": len(val)}
 
 
@@ -1956,6 +1987,7 @@ def set_pagamento(request: Request, payload: dict[str, Any]):
         except Exception as exc:
             raise _internal_error("Errore ripristino pagamento", exc)
         _bollette_cache.pop(f"{ctx['cliente_id']}:{fonte}", None)
+        _previsioni_mod.invalidate(ctx["cliente_id"])
         _api_cache_invalidate(ctx["cliente_id"], "scadenze")
         logger.info(
             "Stato pagamento bk=%s fonte=%s → da_pagare (cliente=%s, utente=%s)",
@@ -1978,6 +2010,7 @@ def set_pagamento(request: Request, payload: dict[str, Any]):
     except Exception as exc:
         raise _internal_error("Errore salvataggio pagamento", exc)
     _bollette_cache.pop(f"{ctx['cliente_id']}:{fonte}", None)
+    _previsioni_mod.invalidate(ctx["cliente_id"])
     _api_cache_invalidate(ctx["cliente_id"], "scadenze")
     logger.info(
         "Stato pagamento bk=%s fonte=%s → %s (cliente=%s, utente=%s)",
@@ -2031,6 +2064,7 @@ def conferma_tutti_pagamenti(request: Request, payload: dict[str, Any]):
     except Exception as exc:
         raise _internal_error("Errore conferma pagamenti", exc)
     _bollette_cache.pop(f"{ctx['cliente_id']}:{fonte}", None)
+    _previsioni_mod.invalidate(ctx["cliente_id"])
     _api_cache_invalidate(ctx["cliente_id"], "scadenze")
     logger.info(
         "Confermati %d pagamenti fonte=%s (cliente=%s, utente=%s)",
@@ -2237,6 +2271,8 @@ def set_anomalia(request: Request, payload: dict[str, Any]):
             "Anomalia ripristinata bk=%s fonte=%s tipo=%s (cliente=%s, utente=%s)",
             bk, fonte, tipo, ctx["cliente_id"], user,
         )
+        _audit(user, "anomalia_ripristinata", ctx["cliente_id"],
+               dettaglio=f"bk={bk} fonte={fonte}", ip=_client_ip(request))
         return {"bk": bk.strip(), "fonte": fonte, "tipo": tipo.strip(), "verificata": False}
     try:
         run_query(f"""
@@ -2257,6 +2293,8 @@ def set_anomalia(request: Request, payload: dict[str, Any]):
         "Anomalia verificata bk=%s fonte=%s tipo=%s (cliente=%s, utente=%s)",
         bk, fonte, tipo, ctx["cliente_id"], user,
     )
+    _audit(user, "anomalia_verificata", ctx["cliente_id"],
+           dettaglio=f"bk={bk} fonte={fonte}", ip=_client_ip(request))
     return {"bk": bk.strip(), "fonte": fonte, "tipo": tipo.strip(), "verificata": True}
 
 
@@ -2296,6 +2334,31 @@ def _is_secure_request(request: Request) -> bool:
     """Cookie Secure solo su HTTPS (diretto o dietro reverse proxy)."""
     proto = request.headers.get("x-forwarded-proto", "").lower()
     return request.url.scheme == "https" or proto == "https"
+
+
+# --- Anti-CSRF: mutazioni autenticate via cookie ---
+# I cookie di sessione sono già HttpOnly + SameSite=Lax (i browser NON
+# allegano il cookie alle richieste POST cross-site). Difesa in più: una
+# richiesta non-safe con Origin/Referer di un ALTRO host è rifiutata —
+# i browser inviano SEMPRE Origin sulle richieste cross-site, quindi un
+# mismatch è un tentativo CSRF; i client API con Basic auth e senza header
+# Origin restano validi (nessun rischio cookie). Origin "null" è rifiutato.
+_UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+
+
+def _same_origin(request: Request) -> bool:
+    """Origin/Referer (se presenti) puntano allo stesso host della richiesta."""
+    src = (request.headers.get("origin") or request.headers.get("referer") or "").strip()
+    if not src:
+        return True  # client API senza header: autenticazione Basic, no cookie
+    if src.lower() == "null":
+        return False
+    try:
+        host = urlsplit(src).netloc.lower().split("@")[-1]
+        req_host = (request.headers.get("host") or "").lower()
+        return bool(host) and bool(req_host) and host == req_host
+    except Exception:
+        return False
 
 
 # --- Profilo DEMO (cliente mock): reset a ogni sessione ---
@@ -2359,7 +2422,8 @@ def api_login(request: Request, payload: dict[str, Any]):
 
     Utenti: clienti_utenti.password_hash (stessa verifica del Basic auth).
     Account ops: APP_USERNAME/APP_PASSWORD (identità anonima). Il cookie è
-    HttpOnly, SameSite=Lax, TTL 7 giorni, vincolato all'hash della password.
+    HttpOnly, SameSite=Lax, TTL configurabile (default 24h), vincolato
+    all'hash della password.
     """
     if not APP_USER_AUTH:
         raise HTTPException(status_code=404, detail="login non attivo su questa installazione")
@@ -2367,6 +2431,20 @@ def api_login(request: Request, payload: dict[str, Any]):
     password = str(payload.get("password") or "")
     if not username or not password:
         raise HTTPException(status_code=400, detail="username e password obbligatori")
+    # Rate limiting login (in-memory, finestra 15 min): 8 tentativi per
+    # IP+utente, 30 per IP (brute force ed enumerazione utenti). Oltre: 429.
+    ip = _client_ip(request)
+    for key, limite in (
+        (f"login:u:{ip}:{username.strip().lower()}", 8),
+        (f"login:ip:{ip}", 30),
+    ):
+        attesa = _rate_limit(key, limite, 15 * 60)
+        if attesa:
+            logger.warning("Rate limit login superato per '%s' (ip %s)", username, ip)
+            raise HTTPException(
+                status_code=429,
+                detail=f"troppi tentativi: riprovare tra {attesa} secondi",
+            )
     identity: str | None = None
     fingerprint = ""
     if (
@@ -2393,10 +2471,16 @@ def api_login(request: Request, payload: dict[str, Any]):
                     ),
                 )
             # login riuscito: entra anche nella cache Basic (cookie perso → Basic ok)
-            _auth_cache[(identity, hashlib.sha256(password.encode("utf-8")).hexdigest())] = time.time()
+            _cache_put(
+                _auth_cache,
+                (identity, hashlib.sha256(password.encode("utf-8")).hexdigest()),
+                time.time(),
+            )
     if identity is None:
         time.sleep(0.3)  # piccolo freno ai tentativi (oltre al costo PBKDF2)
         logger.warning("Login fallito per l'utente '%s'", username)
+        _audit(username.strip().lower(), "login_fallito",
+               dettaglio="credenziali non valide", ip=ip)
         raise HTTPException(status_code=401, detail="credenziali non valide")
     # cliente demo/mock: la nuova sessione riparte dalle decisioni azzerate
     _reset_profilo_mock(identity, "login")
@@ -2412,6 +2496,9 @@ def api_login(request: Request, payload: dict[str, Any]):
         path="/",
     )
     logger.info("Login ok: utente '%s' (sessione emessa)", identity)
+    # Account bootstrap/ops (APP_USERNAME condiviso) distinto dagli utenti
+    # reali di clienti_utenti: azione di audit dedicata.
+    _audit(identity, "login_bootstrap" if fingerprint == "admin" else "login", ip=ip)
     return resp
 
 
@@ -2425,6 +2512,16 @@ def api_logout(request: Request):
     revisione di nuovo piena).
     """
     _reset_profilo_mock(_request_user(request), "logout")
+    _audit(_request_user(request), "logout", ip=_client_ip(request))
+    # Con Redis attivo la sessione è revocata anche server-side; senza, il
+    # token resta valido fino a scadenza/rotazione password (come prima).
+    tok = request.cookies.get(_SESSION_COOKIE)
+    if tok:
+        p = _session_payload(tok)
+        if p:
+            redis_store.session_revoke(
+                str(p.get("u", "")).strip().lower(), str(p.get("j", ""))
+            )
     resp = JSONResponse({"ok": True})
     resp.delete_cookie(_SESSION_COOKIE, path="/")
     resp.delete_cookie(_IMPERSONA_COOKIE, path="/")
@@ -2675,6 +2772,8 @@ def admin_crea_cliente(request: Request, payload: dict[str, Any]):
         raise _internal_error("Errore creazione cliente", exc)
     _cliente_cache.pop(cliente_id, None)
     logger.info("Cliente '%s' creato dall'admin '%s'", cliente_id, admin)
+    _audit(admin, "cliente_creato", cliente_id,
+           dettaglio=f"catalog={uc_catalog} piano={piano_id}", ip=_client_ip(request))
     return {
         "ok": True,
         "cliente_id": cliente_id,
@@ -2758,6 +2857,8 @@ def admin_crea_utente(request: Request, payload: dict[str, Any]):
     logger.info(
         "Utente '%s' (cliente '%s') creato dall'admin '%s'", identita, cliente_id, admin
     )
+    _audit(admin, "utente_creato", cliente_id,
+           dettaglio=f"utente={identita}", ip=_client_ip(request))
     return {
         "ok": True,
         "identita": identita,
@@ -2802,6 +2903,7 @@ def admin_elimina_utente(request: Request, payload: dict[str, Any]):
         raise _internal_error("Errore eliminazione utente", exc)
     _user_cache["ts"] = 0.0
     logger.info("Utente '%s' eliminato dall'admin '%s'", identita, admin)
+    _audit(admin, "utente_eliminato", dettaglio=f"utente={identita}", ip=_client_ip(request))
     return {"ok": True, "identita": identita}
 
 
@@ -2853,6 +2955,7 @@ def admin_utenti_password(request: Request, payload: dict[str, Any]):
         "generata" if generata else "impostata",
         admin,
     )
+    _audit(admin, "password_reset", dettaglio=f"utente={identita}", ip=_client_ip(request))
     return {
         "ok": True,
         "identita": identita,
@@ -2908,6 +3011,8 @@ def admin_utenti_blocca(request: Request, payload: dict[str, Any]):
         "Utente '%s' %s dall'admin '%s'",
         identita, "bloccato" if bloccato else "sbloccato", admin,
     )
+    _audit(admin, "utente_bloccato" if bloccato else "utente_sbloccato",
+           dettaglio=f"utente={identita}", ip=_client_ip(request))
     return {"ok": True, "identita": identita, "bloccato": bloccato}
 
 
@@ -3020,6 +3125,8 @@ def admin_abbonamenti(request: Request, payload: dict[str, Any]):
         "Abbonamento cliente '%s': azione '%s' dall'admin '%s'",
         cliente_id, azione, admin,
     )
+    _audit(admin, "abbonamento", cliente_id,
+           dettaglio=f"azione={azione} valido_al={valido_al}", ip=_client_ip(request))
     return {"ok": True, "cliente_id": cliente_id, "azione": azione}
 
 
@@ -3057,6 +3164,8 @@ def admin_clienti_stato(request: Request, payload: dict[str, Any]):
     logger.info(
         "Cliente '%s' → stato '%s' dall'admin '%s'", cliente_id, stato, admin
     )
+    _audit(admin, "cliente_stato", cliente_id,
+           dettaglio=f"stato={stato}", ip=_client_ip(request))
     return {"ok": True, "cliente_id": cliente_id, "stato": stato}
 
 
@@ -3119,6 +3228,7 @@ def admin_impersona(request: Request, payload: dict[str, Any]):
         path="/",
     )
     logger.warning("IMPERSONAZIONE avviata: admin '%s' → utente '%s'", admin, identita)
+    _audit(admin, "impersona_start", dettaglio=f"utente={identita}", ip=_client_ip(request))
     return resp
 
 
@@ -3130,6 +3240,7 @@ def admin_impersona_stop(request: Request):
     resp = JSONResponse({"ok": True})
     resp.delete_cookie(_IMPERSONA_COOKIE, path="/")
     logger.warning("IMPERSONAZIONE terminata (era attiva come '%s')", user)
+    _audit(user, "impersona_stop", ip=_client_ip(request))
     return resp
 
 
@@ -3206,6 +3317,14 @@ def profilo_password(request: Request, payload: dict[str, Any]):
     user = _request_user(request)
     if not user or user == "anonimo":
         raise HTTPException(status_code=403, detail="utenza non associata a un cliente")
+    # Rate limit: 5 cambi password all'ora per utente (brute force della
+    # password attuale tramite questo endpoint).
+    attesa = _rate_limit(f"pwd:{user}", 5, 3600)
+    if attesa:
+        raise HTTPException(
+            status_code=429,
+            detail=f"troppi tentativi: riprovare tra {attesa} secondi",
+        )
     attuale = str(payload.get("password_attuale") or "")
     nuova = str(payload.get("password_nuova") or "")
     if len(nuova) < 8:
@@ -3246,6 +3365,7 @@ def profilo_password(request: Request, payload: dict[str, Any]):
     # vecchio hash muoiono da sole (fingerprint cambiato)
     _user_cache["ts"] = 0.0
     logger.info("Password profilo aggiornata: utente '%s'", user)
+    _audit(user, "password_cambiata", ip=_client_ip(request))
     resp = JSONResponse({"ok": True, "utente": user})
     # in modalità login: riemette la sessione corrente col nuovo fingerprint,
     # così l'utente resta connesso (le ALTRRE sessioni cadono)
@@ -3308,6 +3428,7 @@ def profilo_contatti(request: Request, payload: dict[str, Any]):
     logger.info(
         "Dati personali aggiornati: utente '%s' cliente '%s'", user, cliente_id
     )
+    _audit(user, "contatti_aggiornati", cliente_id, ip=_client_ip(request))
     return {"ok": True, "cliente_id": cliente_id, **valori}
 
 
@@ -3379,6 +3500,133 @@ def abbonamento_stato(request: Request):
         "user_auth": APP_USER_AUTH,
     }
 
+
+# --- Health / readiness (orchestrazione Docker/K8s/load balancer) ---
+# /healthz = LIVENESS: il processo risponde. Nessuna dipendenza esterna: un
+#   container non deve essere riavviato perché il warehouse o Redis sono giù.
+# /readyz = READINESS: il processo può servire traffico reale. Verifica il
+#   datasource (SELECT 1) con esito in cache 30s (un probe ogni 5-10s non deve
+#   aggiungere query al warehouse); 503 finché il datasource non risponde,
+#   così il load balancer lo toglie dalla rotazione SENZA uccidere il processo.
+# Entrambi esenti dall'autenticazione (vedi optional_basic_auth).
+_readiness_ttl = 30.0
+_readiness: dict[str, Any] = {"ts": 0.0, "ok": False, "detail": "non ancora verificato"}
+
+
+@app.get("/healthz")
+def healthz() -> dict[str, str]:
+    """Liveness probe: sempre 200 se il processo risponde."""
+    return {"status": "ok"}
+
+
+@app.get("/readyz")
+def readyz():
+    """Readiness probe: 200 se il datasource risponde, 503 altrimenti."""
+    now = time.time()
+    if now - _readiness["ts"] > _readiness_ttl:
+        try:
+            run_query("SELECT 1 AS ok")
+            _readiness.update(ts=now, ok=True, detail="datasource ok")
+        except Exception as exc:
+            logger.warning("readyz: datasource non pronto: %s", exc)
+            _readiness.update(ts=now, ok=False, detail="datasource non disponibile")
+    if not _readiness["ok"]:
+        return JSONResponse(
+            {"status": "not_ready", "detail": _readiness["detail"]}, status_code=503
+        )
+    return {"status": "ready", "detail": _readiness["detail"]}
+
+
+# --- Routers estratti da main.py (split per dominio, un router per volta) ---
+# Registrati PRIMA del mount statico e del catch-all SPA: i path /api/export/*
+# e /api/confronto devono avere priorità sulle rotte di frontend.
+try:
+    from .routers.export import router as _export_router  # pacchetto backend.*
+    from .routers import confronto as _confronto_mod
+    from .routers import previsioni as _previsioni_mod
+    from .routers import budget as _budget_consumo_mod
+    from .routers import obiettivi as _obiettivi_mod
+except ImportError:
+    from routers.export import router as _export_router  # import come modulo top-level
+    from routers import confronto as _confronto_mod
+    from routers import previsioni as _previsioni_mod
+    from routers import budget as _budget_consumo_mod
+    from routers import obiettivi as _obiettivi_mod
+
+# I router delle analisi finanziarie (confronto, previsioni, budget
+# consuntivo, obiettivi) riusano ctx/filtri/cache/quota che vivono in
+# main.py: glieli inietta bind() invece di importare main (niente ciclo
+# d'import). Quando lo split sposterà queste dipendenze in services/, i
+# bind spariranno.
+_confronto_mod.bind(
+    ctx_cliente=_ctx_cliente,
+    confermato_sql=_confermato_sql,
+    storico_filtro=_storico_filtro,
+    api_cache_get=_api_cache_get,
+    api_cache_put=_api_cache_put,
+    bollette_cache=_bollette_cache,
+    request_user=_request_user,
+    refresh_retry_after=_refresh_retry_after,
+    register_refresh=_register_refresh,
+    manual_refresh_limit=MANUAL_REFRESH_LIMIT,
+)
+_previsioni_mod.bind(
+    ctx_cliente=_ctx_cliente,
+    confermato_sql=_confermato_sql,
+    storico_filtro=_storico_filtro,
+    documenti_sql=_documenti_sql,
+    pagamenti_table=_PAGAMENTI_TABLE,
+    esc_sql=_esc_sql,
+    api_cache_get=_api_cache_get,
+    api_cache_put=_api_cache_put,
+    bollette_cache=_bollette_cache,
+    request_user=_request_user,
+    refresh_retry_after=_refresh_retry_after,
+    register_refresh=_register_refresh,
+    manual_refresh_limit=MANUAL_REFRESH_LIMIT,
+)
+_budget_consumo_mod.bind(
+    ctx_cliente=_ctx_cliente,
+    confermato_sql=_confermato_sql,
+    storico_filtro=_storico_filtro,
+    budget_table=_BUDGET_TABLE,
+    budget_annuali=_BUDGET_ANNUALI,
+    esc_sql=_esc_sql,
+    api_cache_get=_api_cache_get,
+    api_cache_put=_api_cache_put,
+    bollette_cache=_bollette_cache,
+)
+_obiettivi_mod.bind(
+    ctx_cliente=_ctx_cliente,
+    confermato_sql=_confermato_sql,
+    storico_filtro=_storico_filtro,
+    esc_sql=_esc_sql,
+    audit=_audit,
+    client_ip=_client_ip,
+    request_user=_request_user,
+    api_cache_get=_api_cache_get,
+    api_cache_put=_api_cache_put,
+    bollette_cache=_bollette_cache,
+    staging_schema=STAGING_SCHEMA,
+)
+
+
+def _invalidate_analisi(cliente_id: str) -> None:
+    """Invalida le cache derivate dall'overview (router analisi finanziarie):
+    confronto, previsioni, budget consuntivo e obiettivi. Chiamata dove si
+    invalida l'overview: run ETL con nuovi dati e revisioni confermate o
+    rigettate (i pagamenti toccano solo le previsioni, vedi i loro siti)."""
+    _confronto_mod.invalidate(cliente_id)
+    _previsioni_mod.invalidate(cliente_id)
+    _budget_consumo_mod.invalidate(cliente_id)
+    _obiettivi_mod.invalidate(cliente_id)
+
+
+app.include_router(_export_router)
+app.include_router(_confronto_mod.router)
+app.include_router(_previsioni_mod.router)
+app.include_router(_budget_consumo_mod.router)
+app.include_router(_obiettivi_mod.router)
 
 # --- Static Files Setup ---
 static_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")

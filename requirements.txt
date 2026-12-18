@@ -6,3 +6,10 @@ aiofiles==23.2.1
 databricks-sdk>=0.45.0
 openpyxl==3.1.5
 reportlab==4.4.4
+# Redis opzionale (backend/redis_store.py): attivo solo con REDIS_URL,
+# altrimenti l'app resta in fallback in-memory senza errori
+redis>=5.0.0
+# Allinea l'SDK OpenTelemetry alla versione di opentelemetry-api che fastapi
+# 0.162 installa (>=1.44): senza questo pin pip segnala il conflitto con
+# l'SDK 1.42.1 preinstallata dall'immagine (richiede api==1.42.1)
+opentelemetry-sdk>=1.46.2

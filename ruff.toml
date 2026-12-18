@@ -1,0 +1,23 @@
+# Linting Python (ruff). In CI: `ruff check backend scripts tests`.
+# Set volontariamente contenuto: backend/main.py è un monolite di ~3700 righe
+# in corso di split (routers/services/schemas, vedi DEPLOY_ESTERNO.md); le
+# regole stilistiche più severe arrivano con la ristrutturazione. Qui si
+# catturano errori reali: import inutilizzati, nomi non definiti,
+# riverifica dei confronti, formattazioni rotte.
+target-version = "py312"
+line-length = 110
+
+[lint]
+select = ["E4", "E7", "E9", "F"]
+ignore = ["E501", "E741"]
+
+[lint.isort]
+known-first-party = ["backend"]
+
+[lint.per-file-ignores]
+# main.py: import condizionali pacchetto/top-level e il bootstrap diagnostico
+# violano l'ordine degli import per scelta (fallback di deployment).
+"backend/main.py" = ["E402"]
+# conftest: le env vanno fissate PRIMA dell'import di backend.main (lette a
+# livello di modulo): l'import di pytest dopo il setup è intenzionale.
+"tests/conftest.py" = ["E402"]

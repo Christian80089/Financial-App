@@ -28,8 +28,23 @@ FROM python:3.12-slim
 WORKDIR /app
 COPY requirements.txt constraints.txt requirements-local.txt ./
 RUN pip install --no-cache-dir -r requirements-local.txt
-COPY backend/ ./backend/
-COPY --from=frontend /app/backend/static ./backend/static
-ENV DATA_BACKEND=local DATA_DIR=/app/data
+# Utente non privilegiato: il processo non gira mai come root.
+RUN useradd --system --uid 10001 --no-create-home appuser
+COPY --chown=appuser:appuser backend/ ./backend/
+COPY --from=frontend --chown=appuser:appuser /app/backend/static ./backend/static
+# Deploy senza stato: con DATA_BACKEND=databricks + REDIS_URL il container non
+# ha alcuno stato su disco (dati sul warehouse, sessioni/rate-limit/run ETL
+# su Redis) e le repliche sono intercambiabili. /app/data serve SOLO al
+# backend local (DuckDB read-only sugli export parquet, montati come volume).
+RUN mkdir -p /app/data && chown appuser:appuser /app/data
+ENV DATA_BACKEND=local DATA_DIR=/app/data \
+    PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+USER appuser
 EXPOSE 8000
+# Liveness probe del container: solo /healthz (il processo risponde), così un
+# warehouse o un Redis giù NON fanno riavviare il container. La readiness
+# (GET /readyz: datasource verificato) è per il load balancer/orchestratore:
+# Docker non distingue liveness/readiness come Kubernetes.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD ["python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3).status == 200 else 1)"]
 CMD ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8000"]

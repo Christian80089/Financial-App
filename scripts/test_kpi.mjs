@@ -98,7 +98,7 @@ const variazioniBolletta = (b, tutte, fornitura) => {
 console.log('\nVariazioni bolletta (vs precedente e vs anno prima)')
 {
   const tutte = [
-    { file_path: 'a', data_fattura: '2025-11-20', periodo_inizio: '2025-10-01', importo: 90, pod: 'P1' },
+    { file_path: 'a', data_fattura: '2025-11-20', periodo_inizio: '2025-11-01', importo: 90, pod: 'P1' }, // periodo 2025-11: è il vero YoY della bolletta c (periodo 2026-11)
     { file_path: 'b', data_fattura: '2026-11-20', periodo_inizio: '2026-10-01', importo: 100, pod: 'P1' },
     { file_path: 'c', data_fattura: '2026-12-05', periodo_inizio: '2026-11-01', importo: 120, pod: 'P1' },
     { file_path: 'x', data_fattura: '2026-12-05', periodo_inizio: '2026-11-01', importo: 40, pod: 'ALTRO' },

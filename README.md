@@ -150,9 +150,42 @@ Dopo il deploy, verificare `/api/health` (deep: config + warehouse). Il backend 
 Tutti gli errori 500 restituiscono un dettaglio generico `errore interno (id <err>)` con dettagli tecnici solo nei log, correlabili tramite l'id.
 
 - `GET /api/health` — health check deep: carica il config e lancia `SELECT 1` sul warehouse; risposta `{status: healthy|degraded, checks: {config, dati}}`, cachata 60 s.
+- `GET /healthz` — **liveness probe** (orchestrazione Docker/K8s/LB): sempre 200 se il processo risponde, nessuna dipendenza esterna, esente autenticazione.
+- `GET /readyz` — **readiness probe**: `SELECT 1` sul datasource (esito in cache 30 s), 503 finché non risponde; esente autenticazione. Un container unhealthy NON va riavviato per un warehouse giù: si toglie solo dalla rotazione.
 - `GET /api/fonti` — fonti attive + metadati UI (navigazione sidebar) dal config del cliente. Se fallisce, il frontend usa la navigazione di default mostrando un banner di avviso.
 - `GET /api/bollette?tipo=luce|gas|acqua|tari|condominio|aci|stipendio|estratti_conto` — header + voci di dettaglio; `tipo` validato sul config (invalido → 400; config illeggibile → 503 fail-closed). `refresh=true` salta la cache (TTL 5 min).
 - `GET /api/overview` — righe overview entrate/uscite (livelli documento/voce; default `documento` per evitare doppio conteggio).
 - `POST /api/etl/runs` — body JSON `{"fonti": ["luce", "gas", ...]}`: lancia il job ETL (run-now) con i parametri `catalog` e `fonti`. Fonti non attive o lista vuota → 400. Risposta `{run_id}`.
 - `GET /api/etl/runs/{run_id}` — stato del run per la barra di avanzamento: `{run_id, state, running, progress (0-100), tasks: [{task_key, label, state}]}`; fasi 01 Estrazione, 02 Trasformazione, 03 View con stati `PENDING/RUNNING/SUCCESS/FAILED/UPSTREAM_FAILED/...`.
 - `GET /docs` — documentazione interattiva FastAPI.
+
+## Testing e CI
+
+**Backend (pytest, `tests/`)** — unit e integration leggeri, nessun DB esterno (datasource mockato, Redis in fallback):
+
+```bash
+pip install -r requirements-local.txt pytest
+pytest -v          # 30 test: cache LRU, PBKDF2, sessioni HMAC, retry/timeout
+                   # datasource, traduzione DuckDB, probe, shape errori 422/503
+```
+
+**Frontend (logica pura)** — `npm run test:kpi` (`scripts/test_kpi.mjs`, 34 criteri di accettazione: n.d. invece di 0 €, fallback mese, doppioni, scadenze, budget).
+
+**CI (GitHub Actions, `.github/workflows/ci.yml`)** — a ogni push/PR su `master`:
+
+1. **backend**: `ruff check` (config in `ruff.toml`) + `pytest`;
+2. **frontend**: test KPI + `tsc --noEmit && vite build` + eslint (non bloccante finché il monolite `App.tsx` non è diviso) + generazione di `package-lock.json` caricato come artifact;
+3. **docker**: build dell'immagine (frontend compilato dentro, runtime non-root con HEALTHCHECK).
+
+**`package-lock.json` non è committato** perché npm non è eseguibile sul compute Databricks dove si sviluppa (binario incompatibile). Per renderlo definitivo: scaricare l'artifact `package-lock` da una run CI, committarlo nel repo e sostituire `npm install` con `npm ci` nel workflow e nel Dockerfile (build riproducibili e `npm audit` affidabile).
+
+**Docker**: `docker-compose.yml` aggiunge Redis (tetto `maxmemory`) e resource limits CPU/memoria; con `DATA_BACKEND=databricks` + `REDIS_URL` il deploy è senza stato e le repliche scalano (`--scale app=3`). Dettagli in `DEPLOY_ESTERNO.md` §5.
+
+### Roadmap testing (gap residui)
+
+- [ ] Test E2E browser (Playwright) su app deployata: login, dashboard, filtri, export.
+- [ ] Test di integrazione database (SQL warehouse di test o DuckDB con parquet fixture).
+- [ ] Migrazioni/versioning schema config (clienti, abbonamenti, piani): oggi le colonne si aggiungono a mano.
+- [ ] Ambiente staging separato + deploy automatico da CI.
+- [ ] Test di sicurezza automatizzati (scan dipendenze con lockfile, audit di secret, penetration test di base).
+- [ ] Frontend unit test (Vitest) dopo lo split di `App.tsx` in moduli.

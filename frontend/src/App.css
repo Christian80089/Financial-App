@@ -2793,3 +2793,37 @@ select:focus-visible {
     overflow-wrap: anywhere;
   }
 }
+
+/* --- Stati query (components/QueryState.tsx) --- */
+.skeleton-box {
+  display: inline-block;
+  background: linear-gradient(90deg, #e8eaf2 25%, #f4f5fa 50%, #e8eaf2 75%);
+  background-size: 200% 100%;
+  animation: skeleton-pulse 1.4s ease infinite;
+}
+
+@keyframes skeleton-pulse {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+.query-error {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 8px 0;
+  padding: 8px 12px;
+  background: #fdecea;
+  border: 1px solid #f5c6c2;
+  border-radius: 8px;
+  color: #8a1f19;
+  font-size: 13px;
+}
+
+.offline-banner {
+  margin: 0 0 8px 0;
+  padding: 6px 10px;
+  background: #e2f0ff;
+  border-radius: 6px;
+  font-size: 13px;
+}
