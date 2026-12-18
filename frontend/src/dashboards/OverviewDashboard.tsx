@@ -1407,15 +1407,11 @@ export default function OverviewDashboard({
 
       <section className="filters">
         <div className="filter-group">
-          <span className="filter-label">Anni</span>
+          <span className="filter-label">Anno</span>
           {anni.map((a) => (
-            <button
-              key={a}
-              className={`chip${selAnni.includes(a) ? ' chip-active' : ''}`}
-              onClick={() => toggleAnno(a)}
-            >
+            <Chip key={a} active={selAnni.includes(a)} onClick={() => toggleAnno(a)}>
               {a}
-            </button>
+            </Chip>
           ))}
           {selAnni.length > 0 && (
             <button
@@ -1431,36 +1427,40 @@ export default function OverviewDashboard({
         </div>
         <div className="filter-group">
           <span className="filter-label">Tipo</span>
-          {(
-            [
-              ['tutti', 'Tutti'],
-              ['entrata', 'Entrate'],
-              ['uscita', 'Uscite'],
-            ] as [TipoFilter, string][]
-          ).map(([v, label]) => (
-            <button
-              key={v}
-              className={`chip${selTipo === v ? ' chip-active' : ''}`}
-              onClick={() => {
-                setSelTipo(v)
-                setPage(1)
-              }}
-            >
-              {label}
-            </button>
-          ))}
+          <Chip
+            active={selTipo === 'tutti'}
+            onClick={() => {
+              setSelTipo('tutti')
+              setPage(1)
+            }}
+          >
+            Tutti
+          </Chip>
+          <Chip
+            active={selTipo === 'entrata'}
+            onClick={() => {
+              setSelTipo('entrata')
+              setPage(1)
+            }}
+          >
+            Entrate
+          </Chip>
+          <Chip
+            active={selTipo === 'uscita'}
+            onClick={() => {
+              setSelTipo('uscita')
+              setPage(1)
+            }}
+          >
+            Uscite
+          </Chip>
         </div>
         <div className="filter-group">
           <span className="filter-label">Categoria</span>
           {categorieTutte.map((c) => (
-            <button
-              key={c}
-              className={`chip${selCat.includes(c) ? ' chip-active' : ''}`}
-              style={{ borderColor: catColorOf(c) }}
-              onClick={() => toggleCat(c)}
-            >
+            <Chip key={c} active={selCat.includes(c)} color={catColorOf(c)} onClick={() => toggleCat(c)}>
               {c}
-            </button>
+            </Chip>
           ))}
           {selCat.length > 0 && (
             <button
