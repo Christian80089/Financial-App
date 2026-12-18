@@ -243,7 +243,7 @@ def crea_obiettivo(request: Request, payload: dict[str, Any]):
     except (TypeError, ValueError):
         raise HTTPException(status_code=400, detail="importo_target_eur deve essere numerico")
     if not _MIN_TARGET <= target <= _MAX_TARGET:
-        raise HTTPException(status_code=400, detail=f"importo_target_eur deve essere tra 1 e 10.000.000")
+        raise HTTPException(status_code=400, detail="importo_target_eur deve essere tra 1 e 10.000.000")
     oggi = date.today()
     inizio = _parse_data(payload.get("data_inizio") or oggi.isoformat(), "data_inizio")
     fine = _parse_data(payload.get("data_target"), "data_target")
