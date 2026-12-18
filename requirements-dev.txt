@@ -1,0 +1,12 @@
+# Strumenti di sviluppo e CI: non servono a runtime né su Databricks Apps
+# (requirements.txt resta solo quello).
+#
+# - pytest: unit/API test (tests/, configurazione in pytest.ini)
+# - ruff: lint di backend/scripts/tests (configurazione in ruff.toml)
+# - httpx2: client HTTP richiesto da starlette.testclient — senza questo
+#   pacchetto i test API che usano TestClient falliscono all'import con
+#   RuntimeError (starlette prova httpx2 e poi httpx: installandolo si
+#   soddisfa il percorso principale, indipendente dalla versione)
+pytest
+ruff
+httpx2

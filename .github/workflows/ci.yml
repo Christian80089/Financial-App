@@ -20,7 +20,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Installa dipendenze
-        run: pip install -r requirements-local.txt ruff pytest
+        run: pip install -r requirements-local.txt -r requirements-dev.txt
       - name: Lint (ruff)
         run: ruff check backend scripts tests
       - name: Unit/API test (pytest, nessun DB esterno)
