@@ -159,7 +159,11 @@ Il service principal `app-4ldekw financial-app` ha già i permessi necessari
 lettura del volume `config/clienti`). Serve solo un **secret OAuth**:
 
 * Console: Admin → Identity → service principal `app-4ldekw financial-app` →
-  sezione OAuth/secrets → *Generate secret*.
+  sezione OAuth/secrets → *Generate secret*. ATTENZIONE: la console crea
+  secret con scadenza di 90 giorni — alla scadenza l'app su Render riceve
+  `invalid_client` su ogni chiamata finché il secret non viene rigenerato e
+  l'env aggiornato. Preferire la chiamata REST sotto, che crea un secret da
+  730 giorni.
 * Oppure REST (sul workspace host):
 
   ```sh
@@ -172,7 +176,13 @@ lettura del volume `config/clienti`). Serve solo un **secret OAuth**:
   nell'env dell'host e non condividerlo (resta visibile in questa chat/documento
   se incollato — usare il secret manager dell'host).
 
-* **Rotazione**: `DELETE .../credentials/secrets/<secret-id>` e ricreare.
+* **Rotazione** (solo se necessario — NON ruotare su base periodica: il secret
+  attivo scade il 17/12/2028): l'ordine è obbligatorio — (1) creare il NUOVO
+  secret, (2) aggiornare `DATABRICKS_CLIENT_SECRET` su Render e riavviare il
+  servizio, (3) verificare che l'app funzioni, (4) solo allora eliminare il
+  VECCHIO secret (`DELETE .../credentials/secrets/<secret-id>`). Il DELETE
+  invalida immediatamente il valore in uso: cancellare il secret attivo
+  prima di aver aggiornato l'hosting manda l'app offline con `invalid_client`.
   Nota: esiste già un secret attivo usato dalla piattaforma Databricks Apps —
   crearne uno dedicato all'hosting esterno, non riutilizzare/revocare quello.
 
