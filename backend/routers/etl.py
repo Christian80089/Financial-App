@@ -145,16 +145,24 @@ def start_etl_run(request: Request, payload: dict[str, Any]):
         ]
         if raw_parts:
             docs_sql = "\nUNION ALL\n".join(raw_parts)
-            n_documenti = run_query(
-                f"WITH docs AS ({docs_sql}) "
-                f"SELECT COUNT(DISTINCT content_hash) AS n FROM docs "
-                f"WHERE ingested_at >= DATE_TRUNC('month', current_date())"
-            )[0]["n"]
-            if n_documenti >= int(max_documenti):
-                raise HTTPException(
-                    status_code=429,
-                    detail=f"il piano '{piano['piano_id']}' consente {max_documenti} documenti unici al mese; il cliente ne ha già {n_documenti}",
-                )
+            try:
+                # Format.JSON_ARRAY serializza i valori come STRINGHE: cast
+                # esplicito come in _fonte_fingerprint, altrimenti il confronto
+                # col limite del piano solleva un TypeError non gestito (500).
+                n_documenti = int(run_query(
+                    f"WITH docs AS ({docs_sql}) "
+                    f"SELECT COUNT(DISTINCT content_hash) AS n FROM docs "
+                    f"WHERE ingested_at >= DATE_TRUNC('month', current_date())"
+                )[0]["n"])
+                if n_documenti >= int(max_documenti):
+                    raise HTTPException(
+                        status_code=429,
+                        detail=f"il piano '{piano['piano_id']}' consente {max_documenti} documenti unici al mese; il cliente ne ha già {n_documenti}",
+                    )
+            except HTTPException:
+                raise
+            except Exception as exc:
+                raise _internal_error("Errore conteggio documenti del mese", exc)
     # Snapshot del contenuto attuale delle raw: preso PRIMA del lancio per non
     # perdere scritture del job (che impiega minuti a raggiungere il warehouse).
     snap: dict[str, tuple[int, str] | None] = {}
