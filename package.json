@@ -9,6 +9,7 @@
     "build:frontend": "tsc --noEmit && vite build frontend --emptyOutDir",
     "dev": "vite frontend",
     "test:kpi": "node scripts/test_kpi.mjs",
+    "test:budget": "node scripts/test_budget.mjs",
     "lint": "eslint frontend/src"
   },
   "dependencies": {

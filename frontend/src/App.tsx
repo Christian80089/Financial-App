@@ -532,6 +532,7 @@ function App() {
           fontiDisponibili={navFonti}
           tipo={tipo}
           onRefresh={() => setRefreshTick((t) => t + 1)}
+          driveAttivo={!!fontiStato?.drive_connection}
         />
       )}
       {revOpen && (

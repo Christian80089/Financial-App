@@ -119,3 +119,55 @@ def test_probe_non_inghiottiti_dalla_spa(client):
     # una rotta UI inesistente serve la SPA (index.html) o 404, mai 500
     r = client.get("/rotta-ui-inesistente")
     assert r.status_code in (200, 404)
+
+
+# --- /api/fonti: drive_connection del cliente nel payload ---
+# Il pannello Elaborazione mostra l'avvio per le cartelle Google Drive
+# solo se il cliente ha una drive_connection configurata
+# (config.clienti); altrimenti resta solo il caricamento PDF per fonte.
+# Il payload la riporta sempre (stringa o null), presa dal ctx.
+def _get_fonti(client, monkeypatch, main, cliente, drive):
+    ctx = {
+        "cliente_id": cliente,
+        "nome": cliente,
+        "catalog": "workspace",
+        "drive_connection": drive,
+        "piano": None,
+        "fonti": {"luce": {"raw_table": "bollette_luce"}},
+        "tipi": {},
+    }
+    monkeypatch.setattr(main, "_ctx_cliente", lambda request, refresh=False: ctx)
+    monkeypatch.setattr(
+        main,
+        "run_query",
+        lambda sql: (
+            [
+                {
+                    "fonte": "luce",
+                    "attivo": "true",
+                    "raw_table": "bollette_luce",
+                    "header_table": "bollette_luce_header",
+                    "dettaglio_table": "bollette_luce_dettaglio",
+                }
+            ]
+            if "fonti_cliente" in sql
+            else []
+        ),
+    )
+    monkeypatch.setattr(main, "_api_cache_get", lambda key: None)
+    monkeypatch.setattr(main, "_api_cache_put", lambda key, payload: None)
+    return client.get("/api/fonti")
+
+
+def test_fonti_drive_connection_configurata(client, monkeypatch, main):
+    r = _get_fonti(client, monkeypatch, main, "cli-drive", "google_drive_connection")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["drive_connection"] == "google_drive_connection"
+    assert body["fonti"][0]["fonte"] == "luce"
+
+
+def test_fonti_drive_connection_assente(client, monkeypatch, main):
+    r = _get_fonti(client, monkeypatch, main, "cli-nodrive", None)
+    assert r.status_code == 200
+    assert r.json()["drive_connection"] is None

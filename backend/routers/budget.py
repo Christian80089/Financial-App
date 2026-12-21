@@ -4,10 +4,18 @@ GET /api/budget/consumo?anno=YYYY&mese=M completa il budget per fonte già
 supportato da main.py (righe budget_mensile per fonte, 'totale' = complessivo
 mensile, fonti annuali con mese = 0) con il consuntivo: quanto è stato
 SPESO davvero per fonte, dallo storico confermato della view overview
-(livello 'documento', uscite — stessa semantica dei KPI).
+(livello 'documento', SOLO uscite — v.tipo = 'uscita', stessa semantica
+dei KPI: stipendio e le altre entrate non sono "speso").
 
 Fonti mensili: speso del mese. Fonti annuali (tari, condominio, aci, acqua,
-assicurazioni): speso dell'intero anno. Stato per riga: 'senza_budget',
+assicurazioni): speso dell'intero anno.
+
+La view nomina le fonti come le tabelle ('bollette_luce', 'costi_aci',
+'polizze_assicurazioni', 'spese_condominio'), budget_mensile come la UI
+('luce', 'aci', 'assicurazioni', 'condominio'): lo speso normalizza qui
+la fonte allo stile della tabella budget, così il merge per fonte funziona.
+
+Stato per riga: 'senza_budget',
 'sotto' (≤ 80% del budget), 'vicino' (80-100%), 'superato' (> 100%).
 
 Nessun cambio schema: due letture (budget + speso) e il merge in Python.
@@ -85,26 +93,37 @@ def invalidate(cliente_id: str) -> None:
 
 
 def _speso_sql(ctx: dict[str, Any], anno: int, mese: int) -> str:
-    """Uscite confermate per fonte: finestra del mese e finestra dell'anno
-    (per le fonti a budget annuale) in un solo statement (UNION ALL)."""
+    """Uscite confermate per fonte (solo v.tipo = 'uscita': le entrate non
+    sono "speso"), finestra del mese e finestra dell'anno (per le fonti a
+    budget annuale) in un solo statement (UNION ALL).
+
+    La fonte della view viene normalizzata allo stile della tabella budget
+    (Tipo della UI: 'bollette_luce' → 'luce', 'spese_condominio' →
+    'condominio', ...) così il merge budget ↔ speso per fonte combacia.
+    """
+    fonte_tipo = (
+        "CASE WHEN v.fonte = 'spese_condominio' THEN 'condominio' "
+        "ELSE regexp_replace(v.fonte, '^(bollette_|costi_|polizze_)', '') END"
+    )
     gates = (
         "WHERE v.livello = 'documento'\n"
+        "  AND v.tipo = 'uscita'\n"
         f"  AND {_confermato_sql(ctx, 'rv.file_path = v.file_path')}\n"
         f"  {_storico_filtro(ctx, 'v.data_movimento')}"
     )
     return (
         "SELECT fonte, finestra, SUM(importo_eur) AS speso\nFROM (\n"
-        "  SELECT v.fonte AS fonte, 'mese' AS finestra, v.importo_eur AS importo_eur\n"
+        f"  SELECT {fonte_tipo} AS fonte, 'mese' AS finestra, v.importo_eur AS importo_eur\n"
         f"  FROM {ctx['catalog']}.cur.vw_overview_entrate_uscite v\n"
         f"  {gates}\n"
         f"    AND v.anno = {anno} AND v.mese = {mese}\n"
         "  UNION ALL\n"
-        "  SELECT v.fonte AS fonte, 'anno' AS finestra, v.importo_eur AS importo_eur\n"
+        f"  SELECT {fonte_tipo} AS fonte, 'anno' AS finestra, v.importo_eur AS importo_eur\n"
         f"  FROM {ctx['catalog']}.cur.vw_overview_entrate_uscite v\n"
         f"  {gates}\n"
         f"    AND v.anno = {anno}\n"
-        ") s\n"
-        "WHERE s.fonte IS NOT NULL\n"
+        ")\n"
+        "WHERE fonte IS NOT NULL\n"
         "GROUP BY fonte, finestra"
     )
 

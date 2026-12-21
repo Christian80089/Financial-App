@@ -24,6 +24,10 @@ export interface FontiResponse {
   } | null
   fonti_attive?: number
   fonti_eccessive?: number
+  // Connettore Google Drive del cliente (config.clienti.drive_connection):
+  // presente = pannello Elaborazione completo (avvio anche per le cartelle
+  // Drive); assente = solo caricamento PDF per fonte.
+  drive_connection?: string | null
 }
 
 export interface SessioneResponse {

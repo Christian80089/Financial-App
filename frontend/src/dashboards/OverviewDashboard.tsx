@@ -33,7 +33,8 @@ import {
   monthLabel,
   num,
 } from '../lib/format'
-import { Delta, deltaEuro, deltaEuroOpt } from './shared'
+import { CONFIG, Delta, deltaEuro, deltaEuroOpt } from './shared'
+import { proiezioneBudget } from '../lib/budget'
 
 // --- Overview: entrate e uscite categorizzate da tutte le fonti ---
 // View workspace.cur.vw_overview_entrate_uscite: una riga per documento
@@ -430,9 +431,12 @@ export default function OverviewDashboard({
   // Blocco "Confronto periodi custom": chiuso di default, si apre col toggle
   // nella card; i 2 periodi preimpostati restano in memoria anche chiuso.
   const [confrontoCustomOpen, setConfrontoCustomOpen] = useState(false)
-  // Budget consuntivo: mese di riferimento (default mese corrente).
+  // Budget consuntivo: mese di riferimento (default mese corrente) e
+  // ordinamento della tabella per fonte (utilizzo dal più alto, stato
+  // critico prima, oppure fonte A-Z).
   const [budgetAnno, setBudgetAnno] = useState(() => new Date().getFullYear())
   const [budgetMese, setBudgetMese] = useState(() => new Date().getMonth() + 1)
+  const [budgetOrdina, setBudgetOrdina] = useState<'utilizzo' | 'stato' | 'fonte'>('utilizzo')
   // Consuntivo del mese scelto via TanStack Query: la chiave (anno+mese)
   // riscarica da sola quando cambiano i Select.
   const budgetQ = useBudgetConsumo<BudgetConsumoResponse>(budgetAnno, budgetMese)
@@ -532,9 +536,11 @@ export default function OverviewDashboard({
     }
   }
 
-  // Budget consuntivo: riepilogo complessivo a mini-card (budget, speso,
-  // residuo, utilizzo con barra colorata per stato), poi la tabella per fonte
-  // con barra di utilizzo e stato in pill.
+  // Budget consuntivo: riepilogo complessivo del MESE a mini-card (budget,
+  // speso, residuo, utilizzo con barra colorata per stato) — distinto dai
+  // budget delle singole fonti, non ne è la somma — poi la tabella per fonte
+  // con barra di utilizzo, stato in pill, proiezioni del periodo in corso e
+  // righe cliccabili (drill-down alla dashboard della fonte).
   const renderBudgetConsumo = () => {
     const bdati = budgetConsumo
     if (!bdati) return null
@@ -544,12 +550,38 @@ export default function OverviewDashboard({
     const barCls = (stato: string) =>
       stato === 'superato' ? 'barra-budget-over' : stato === 'vicino' ? 'barra-budget-warn' : ''
     const pctBar = (pct: number | null) => `${Math.min(100, Math.max(0, pct ?? 0))}%`
+    // Ordinamento: utilizzo dal più alto (i sforamenti saltano fuori subito),
+    // stato (superati, poi vicini, poi senza budget), oppure fonte A-Z.
+    const ordineStato: Record<string, number> = { superato: 0, vicino: 1, senza_budget: 2, sotto: 3 }
+    const righe = [...bdati.righe].sort((a, b) => {
+      if (budgetOrdina === 'fonte') return a.fonte.localeCompare(b.fonte, 'it')
+      if (budgetOrdina === 'stato')
+        return (
+          (ordineStato[a.stato] ?? 9) - (ordineStato[b.stato] ?? 9) ||
+          a.fonte.localeCompare(b.fonte, 'it')
+        )
+      return (b.utilizzo_pct ?? -1) - (a.utilizzo_pct ?? -1) || a.fonte.localeCompare(b.fonte, 'it')
+    })
+    // Etichetta/icona della fonte (il backend normalizza i nomi allo stile
+    // della UI) e drill-down alla dashboard dedicata.
+    const cfgFonte = (fonte: string) =>
+      (CONFIG as Record<string, { icona: string; navLabel: string } | undefined>)[fonte]
+    // Proiezione della riga: stima a fine periodo + importo/giorno residuo,
+    // SOLO se il mese/anno selezionato è quello in corso (con giorni restanti).
+    const proiezione = (r: BudgetConsumoRiga) =>
+      proiezioneBudget({
+        speso: r.speso_eur ?? 0,
+        budget: r.budget_eur,
+        annuale: r.tipo === 'annuale',
+        anno: bdati.anno,
+        mese: bdati.mese,
+      })
     return (
       <>
         <div className="budget-totale">
           <div className="budget-totale-item">
             <span>
-              Budget — {MESI[bdati.mese - 1]} {bdati.anno}
+              Budget complessivo — {MESI[bdati.mese - 1]} {bdati.anno}
             </span>
             <b>{tot.budget_eur !== null ? eur(tot.budget_eur) : 'n.d.'}</b>
           </div>
@@ -572,6 +604,10 @@ export default function OverviewDashboard({
             <span className="hint">{STATO_LABEL[tot.stato] ?? tot.stato}</span>
           </div>
         </div>
+        <p className="budget-totale-note hint">
+          Il budget complessivo è un tetto autonomo sulle uscite del mese: NON è la somma dei
+          budget delle fonti (le fonti annuali, inoltre, coprono l'intero anno).
+        </p>
         <div className="table-wrapper">
           <table className="bollette-table">
             <thead>
@@ -583,34 +619,63 @@ export default function OverviewDashboard({
                 <th className="right">Residuo</th>
                 <th>Utilizzo</th>
                 <th>Stato</th>
+                <th
+                  title="Stima della spesa a fine periodo e importo medio ancora spendibile al giorno. Vale solo per il mese in corso ed è una proiezione, non un dato consuntivo."
+                >
+                  Proiezione
+                </th>
               </tr>
             </thead>
             <tbody>
-              {bdati.righe.map((r) => (
-                <tr key={r.fonte}>
-                  <td className="wrap">{r.fonte}</td>
-                  <td>{r.tipo === 'annuale' ? 'anno' : 'mese'}</td>
-                  <td className="right">{r.budget_eur !== null ? eur(r.budget_eur) : 'n.d.'}</td>
-                  <td className="right">{r.speso_eur !== null ? eur(r.speso_eur) : 'n.d.'}</td>
-                  <td className="right">{r.residuo_eur !== null ? eur(r.residuo_eur) : '—'}</td>
-                  <td>
-                    <span className="hint nw">
-                      {r.utilizzo_pct !== null ? `${decFmt(r.utilizzo_pct, 1)}%` : '—'}
-                    </span>
-                    {r.utilizzo_pct !== null && (
-                      <div className={`barra-budget ${barCls(r.stato)}`}>
-                        <div style={{ width: pctBar(r.utilizzo_pct) }} />
-                      </div>
-                    )}
-                  </td>
-                  <td>
-                    <span className={`admin-pill ${pillCls(r.stato)}`}>{STATO_LABEL[r.stato] ?? r.stato}</span>
-                  </td>
-                </tr>
-              ))}
+              {righe.map((r) => {
+                const cfg = cfgFonte(r.fonte)
+                const p = proiezione(r)
+                return (
+                  <tr
+                    key={r.fonte}
+                    className={cfg ? 'budget-riga-click' : undefined}
+                    style={cfg ? { cursor: 'pointer' } : undefined}
+                    title={cfg ? 'Clic per aprire la dashboard della fonte' : undefined}
+                    onClick={cfg ? () => onNavigate(r.fonte as Tipo) : undefined}
+                  >
+                    <td className="wrap">{cfg ? `${cfg.icona} ${cfg.navLabel}` : r.fonte}</td>
+                    <td>{r.tipo === 'annuale' ? 'anno' : 'mese'}</td>
+                    <td className="right">{r.budget_eur !== null ? eur(r.budget_eur) : 'n.d.'}</td>
+                    <td className="right">{r.speso_eur !== null ? eur(r.speso_eur) : 'n.d.'}</td>
+                    <td className="right">{r.residuo_eur !== null ? eur(r.residuo_eur) : '—'}</td>
+                    <td>
+                      <span className="hint nw">
+                        {r.utilizzo_pct !== null ? `${decFmt(r.utilizzo_pct, 1)}%` : '—'}
+                      </span>
+                      {r.utilizzo_pct !== null && (
+                        <div className={`barra-budget ${barCls(r.stato)}`}>
+                          <div style={{ width: pctBar(r.utilizzo_pct) }} />
+                        </div>
+                      )}
+                    </td>
+                    <td>
+                      <span className={`admin-pill ${pillCls(r.stato)}`}>{STATO_LABEL[r.stato] ?? r.stato}</span>
+                    </td>
+                    <td>
+                      {p ? (
+                        <span
+                          className="hint nw"
+                          title={`Proiezione del periodo in corso (stima, non dato consuntivo): ≈ ${eur(p.stimaFinePeriodo)} a fine periodo, ${eur(p.giornalieroResiduo ?? 0)}/giorno ancora spendibili per ${p.giorniResidui} giorni.`}
+                        >
+                          ≈ {eur(p.stimaFinePeriodo)}
+                          {p.giornalieroResiduo !== null ? ` · ${eur(p.giornalieroResiduo)}/g` : ''}{' '}
+                          <span className="hint">(stima)</span>
+                        </span>
+                      ) : (
+                        '—'
+                      )}
+                    </td>
+                  </tr>
+                )
+              })}
               {!bdati.righe.length && (
                 <tr>
-                  <td colSpan={7}>nessun budget né spesa nel mese</td>
+                  <td colSpan={8}>nessun budget né spesa nel mese</td>
                 </tr>
               )}
             </tbody>
@@ -1817,9 +1882,25 @@ export default function OverviewDashboard({
         <div className="confronto-head">
           <h3>
             Budget vs speso{' '}
-            <span className="hint">consuntivo per fonte; le fonti annuali confrontano l'intero anno</span>
+            <span className="hint">
+              consuntivo per fonte sul totale di ogni fonte (clic su una riga per aprire la sua
+              dashboard); le fonti annuali confrontano l'intero anno
+            </span>
           </h3>
           <div className="budget-picker">
+            <label className="month-picker">
+              <span>Ordina per</span>
+              <Select
+                value={budgetOrdina}
+                options={[
+                  { value: 'utilizzo', label: 'Utilizzo (dal più alto)' },
+                  { value: 'stato', label: 'Stato (prima i superati)' },
+                  { value: 'fonte', label: 'Fonte (A-Z)' },
+                ]}
+                onChange={(v) => setBudgetOrdina(v as 'utilizzo' | 'stato' | 'fonte')}
+                ariaLabel="Ordinamento della tabella budget vs speso"
+              />
+            </label>
             <label className="month-picker">
               <span>Anno</span>
               <Select

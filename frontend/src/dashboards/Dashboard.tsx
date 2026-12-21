@@ -11,7 +11,8 @@ import { Chip } from '../components/Chip'
 import { Select } from '../components/Select'
 import { msgErroreQuery, useAnomalieVerificate, useBollette, useBudgetFonte } from '../hooks/queries'
 import type { ApiResponse, Bolletta, Voce } from '../types'
-import { dateFmt, decFmt, eur, monthLabel, num, PALETTE } from '../lib/format'
+import { dateFmt, decFmt, eur, MESI, monthLabel, num, PALETTE } from '../lib/format'
+import { anniBudget, consuntivoBudget, STATO_BUDGET_LABEL } from '../lib/budget'
 import { CONFIG, Delta, deltaEuro, deltaEuroOpt, giorniFatturati, variazioniBolletta } from './shared'
 import type { BudgetRow } from './shared'
 
@@ -56,8 +57,13 @@ export default function Dashboard({ tipo }: { tipo: 'luce' | 'gas' | 'acqua' | '
   // pulsante non facesse nulla) — ora si vede il motivo (status HTTP e detail).
   const [anomErrore, setAnomErrore] = useState<string | null>(null)
   const [mostraVerificate, setMostraVerificate] = useState(false)
+  // Periodo del budget della fonte, ESPLICITO e selezionabile: mese per le
+  // fonti mensili, anno per quelle annuali. Default = periodo corrente;
+  // MAI dedotto dai dati filtrati o dal confronto.
+  const [budgetAnno, setBudgetAnno] = useState(() => new Date().getFullYear())
+  const [budgetMese, setBudgetMese] = useState(() => new Date().getMonth() + 1)
   // Budget di QUESTA fonte (da /api/budget?fonte=tipo): card con speso,
-  // residuo, utilizzo e stato per il mese di riferimento della fonte.
+  // residuo, utilizzo e stato per il periodo scelto.
   // (budgetRighe è derivata dalla query TanStack, niente stato locale.)
   const [budgetInput, setBudgetInput] = useState('')
   const [budgetMsg, setBudgetMsg] = useState<string | null>(null)
@@ -522,53 +528,31 @@ export default function Dashboard({ tipo }: { tipo: 'luce' | 'gas' | 'acqua' | '
     return [...m.entries()].sort((a, b) => a[0].localeCompare(b[0]))
   }, [filtered, cfg])
 
-  // Budget della fonte per il periodo di riferimento: mese per le fonti
-  // periodiche, ANNO per ACI/Acqua/Assicurazioni/condominio/TARI. Speso,
-  // residuo e utilizzo sono calcolati sui documenti della stessa fonte nel
-  // periodo scelto; il budget complessivo mensile (fonte 'totale') resta in Overview.
-  const budgetFonte = useMemo(() => {
-    if (!months.length) return null
-    const annuale = Boolean(confronto?.annuale)
-    let chiave: string
-    let anno: number
-    let mese: number
-    let speso: number
-    if (annuale) {
-      chiave = confronto!.lastKey
-      anno = Number(chiave)
-      mese = 0
-      speso = months
-        .filter(([k]) => k.slice(0, 4) === chiave)
-        .reduce((s, [, v]) => s + v.eur, 0)
-    } else {
-      ;[chiave] = months[months.length - 1]
-      ;[anno, mese] = chiave.split('-').map(Number)
-      speso = months[months.length - 1][1].eur
-    }
-    const riga = (budgetRighe ?? []).find(
-      (r) => Number(r.anno) === anno && Number(r.mese) === (annuale ? 0 : mese),
-    )
-    const budgetEur = riga ? num(riga.budget_eur) : null
-    const utilizzo = budgetEur !== null && budgetEur > 0 ? (speso / budgetEur) * 100 : null
-    return {
-      annuale,
-      chiave,
-      anno,
-      mese,
-      budgetEur,
-      speso,
-      residuo: budgetEur !== null ? budgetEur - speso : null,
-      utilizzo,
-      stato:
-        utilizzo === null
-          ? null
-          : utilizzo > 100
-            ? 'superato'
-            : utilizzo >= 80
-              ? 'vicino al limite'
-              : 'sotto budget',
-    }
-  }, [months, budgetRighe, confronto])
+  // Budget della fonte per il periodo scelto (budgetAnno/budgetMese):
+  // mese per le fonti mensili, ANNO per ACI/Acqua/Assicurazioni/
+  // condominio/TARI. Il consuntivo (speso, residuo, utilizzo, stato e
+  // proiezioni) è calcolato da lib/budget sul TOTALE della fonte — TUTTI i
+  // documenti del payload (data.header), NON filtered — così i filtri
+  // fornitore/fornitura/anno non lo alterano mai. Il periodo è esplicito e
+  // selezionabile dall'utente, mai dedotto dai dati o dal confronto; il
+  // budget complessivo mensile (fonte 'totale') resta in Overview.
+  const budgetFonte = useMemo(
+    () =>
+      data
+        ? consuntivoBudget({
+            docs: data.header ?? [],
+            righe: budgetRighe,
+            tipo,
+            anno: budgetAnno,
+            mese: budgetMese,
+          })
+        : null,
+    [data, budgetRighe, tipo, budgetAnno, budgetMese],
+  )
+
+  // Anni proposti dal selettore del periodo: anni con documenti o budget,
+  // più quello corrente (dal più recente).
+  const budgetAnni = useMemo(() => anniBudget(data?.header, budgetRighe), [data, budgetRighe])
 
   // Salvataggio/azzera del budget della fonte via /api/budget (fonte=tipo).
   const salvaBudgetFonte = async (valRaw?: string) => {
@@ -1119,11 +1103,12 @@ export default function Dashboard({ tipo }: { tipo: 'luce' | 'gas' | 'acqua' | '
                     className="kpi-label"
                     title={
                       budgetFonte.annuale
-                        ? `Budget di questa fonte per ${budgetFonte.chiave}: residuo, utilizzo e stato rispetto alla spesa della fonte nello stesso anno.`
-                        : `Budget di questa fonte per ${monthLabel(budgetFonte.chiave)}: residuo, utilizzo e stato rispetto alla spesa della fonte nello stesso mese. Il budget complessivo del mese si imposta nella Overview.`
+                        ? `Budget annuale della fonte per il ${budgetFonte.anno}: speso, residuo e utilizzo calcolati sul totale della fonte nell'anno, indipendenti dai filtri attivi. Il budget complessivo del mese si imposta nella Overview.`
+                        : `Budget della fonte per ${monthLabel(budgetFonte.chiave)}: speso, residuo e utilizzo calcolati sul totale della fonte nel mese, indipendenti dai filtri attivi. Il budget complessivo del mese si imposta nella Overview.`
                     }
                   >
-                    Budget {budgetFonte.annuale ? budgetFonte.chiave : monthLabel(budgetFonte.chiave)}
+                    Budget{' '}
+                    {budgetFonte.annuale ? `${budgetFonte.anno} (annuale)` : monthLabel(budgetFonte.chiave)}
                   </span>
                   {budgetFonte.budgetEur !== null ? (
                     <>
@@ -1135,34 +1120,72 @@ export default function Dashboard({ tipo }: { tipo: 'luce' | 'gas' | 'acqua' | '
                         className={`kpi-sub ${
                           budgetFonte.stato === 'superato'
                             ? 'text-bad'
-                            : budgetFonte.stato === 'vicino al limite'
+                            : budgetFonte.stato === 'vicino'
                               ? 'text-warn'
                               : 'text-good'
                         }`}
                       >
                         utilizzo {budgetFonte.utilizzo !== null ? `${budgetFonte.utilizzo.toFixed(1)}%` : 'n.d.'} —{' '}
-                        {budgetFonte.stato}
+                        {STATO_BUDGET_LABEL[budgetFonte.stato]}
                       </span>
                       <div
                         className={`barra-budget${
                           budgetFonte.stato === 'superato'
                             ? ' barra-budget-over'
-                            : budgetFonte.stato === 'vicino al limite'
+                            : budgetFonte.stato === 'vicino'
                               ? ' barra-budget-warn'
                               : ''
                         }`}
                       >
                         <div style={{ width: `${Math.min(100, budgetFonte.utilizzo ?? 0)}%` }} />
                       </div>
+                      {budgetFonte.proiezione && (
+                        <span
+                          className="kpi-sub kpi-proiezione"
+                          title={`Proiezione del periodo in corso: stima lineare della spesa a fine periodo (già speso ${eur(budgetFonte.speso)} in ${budgetFonte.proiezione.giorniTrascorsi} giorni) e importo medio ancora spendibile al giorno. È una stima, non un dato consuntivo.`}
+                        >
+                          ≈ {eur(budgetFonte.proiezione.stimaFinePeriodo)} a fine periodo
+                          {budgetFonte.proiezione.giornalieroResiduo !== null && (
+                            <> · {eur(budgetFonte.proiezione.giornalieroResiduo)}/giorno</>
+                          )}{' '}
+                          <span className="hint">(proiezione)</span>
+                        </span>
+                      )}
                     </>
                   ) : (
                     <span className="kpi-value kpi-value-sm">Non impostato</span>
                   )}
+                  <div className="budget-picker budget-picker-fonte">
+                    <label className="month-picker">
+                      <span>Anno</span>
+                      <Select
+                        value={String(budgetAnno)}
+                        options={budgetAnni.map((a) => ({ value: String(a), label: String(a) }))}
+                        onChange={(v) => setBudgetAnno(Number(v))}
+                        ariaLabel="Anno del budget della fonte"
+                      />
+                    </label>
+                    {!budgetFonte.annuale && (
+                      <label className="month-picker">
+                        <span>Mese</span>
+                        <Select
+                          value={String(budgetMese)}
+                          options={MESI.map((m, i) => ({ value: String(i + 1), label: m }))}
+                          onChange={(v) => setBudgetMese(Number(v))}
+                          ariaLabel="Mese del budget della fonte"
+                        />
+                      </label>
+                    )}
+                  </div>
                   <div className="budget-edit">
                     <input
                       value={budgetInput}
                       onChange={(e) => setBudgetInput(e.target.value)}
-                      placeholder={budgetFonte.annuale ? 'budget € / anno' : 'budget € / mese'}
+                      placeholder={
+                        budgetFonte.annuale
+                          ? `budget € anno ${budgetFonte.anno}`
+                          : `budget € ${monthLabel(budgetFonte.chiave)}`
+                      }
                       inputMode="decimal"
                     />
                     <button

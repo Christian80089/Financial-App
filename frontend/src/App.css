@@ -1252,6 +1252,42 @@ select:focus-visible {
   border-bottom: 1px dashed #f3f4f6;
 }
 
+/* Upload PDF da UI (sezione "Carica PDF"): lista dei file scelti e azioni */
+.etl-file-list {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 8px 12px;
+  border: 1px dashed #c7d2fe;
+  border-radius: 10px;
+  font-size: 0.82rem;
+  color: #374151;
+}
+
+.etl-file-list li {
+  padding: 3px 0;
+  overflow-wrap: anywhere;
+}
+
+.etl-file-list li.etl-file-actions {
+  padding-top: 6px;
+  border-top: 1px dashed #e5e7eb;
+}
+
+.etl-file-list small {
+  color: #9ca3af;
+}
+
+.etl-btn-ghost {
+  border-color: #e5e7eb;
+  color: #6b7280;
+  font-weight: 500;
+}
+
+.etl-btn-ghost:hover:not(:disabled) {
+  background: #f9fafb;
+  color: #374151;
+}
+
 .etl-done {
   margin-top: 10px;
   font-size: 0.9rem;
@@ -3188,6 +3224,36 @@ select:focus-visible {
   align-self: flex-end;
 }
 
+/* --- Upload ETL: riga file con selettore fonte per documento ---
+   Ogni PDF caricato dichiara la PROPRIA fonte (selettore accanto al
+   file): il documento va nella cartella del volume di quella fonte e il
+   backend verifica che il contenuto sia compatibile (verifica fonte↔PDF). */
+.etl-file-list .etl-file-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.etl-file-row .etl-file-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.etl-file-row .select {
+  flex: 0 1 11rem;
+  min-width: 8.5rem;
+}
+
+/* Su mobile la riga va a capo: nome sopra, selettore fonte sotto */
+@media (max-width: 768px) {
+  .etl-file-list .etl-file-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+}
+
 .obiettivo-progresso {
   min-width: 8rem;
 }
@@ -3272,4 +3338,36 @@ select:focus-visible {
     right: 16px;
     bottom: 16px;
   }
+}
+
+/* --- Budget: periodo selezionabile nella card fonte, proiezioni,
+       distinzione complessivo/fonti e righe cliccabili (Overview) --- */
+
+/* Selettore del periodo del budget dentro la card della fonte */
+.budget-picker-fonte {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 0.6rem;
+  margin-top: 0.35rem;
+}
+
+/* Riga proiezione della card budget: stima, non consuntivo (corsivo) */
+.kpi-proiezione {
+  font-style: italic;
+}
+
+/* Nota budget complessivo del mese vs budget per fonte (Overview) */
+.budget-totale-note {
+  margin: 0.4rem 0 0;
+}
+
+/* Righe della tabella Budget vs speso: drill-down alla dashboard fonte */
+.bollette-table tr.budget-riga-click {
+  cursor: pointer;
+  transition: background 0.1s ease;
+}
+
+.bollette-table tr.budget-riga-click:hover {
+  background: #eef2ff;
 }

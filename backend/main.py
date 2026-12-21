@@ -61,8 +61,10 @@ logger = logging.getLogger(__name__)
 # con i routers estratti, per evitare la dipendenza circolare main <-> routers.
 try:
     from .services.common import _internal_error  # pacchetto backend.* (uvicorn backend.main:app)
+    from .services import uploads as uploads_service  # volume staging upload PDF (best-effort)
 except ImportError:
     from services.common import _internal_error  # import come modulo top-level
+    from services import uploads as uploads_service
 
 app = FastAPI(title="Dashboard Finanze: Bollette Luce, Gas, Acqua, TARI, Condominio, Costi ACI, Stipendio ed Estratti Conto")
 
@@ -991,7 +993,7 @@ def _ctx_cliente(request: Request, refresh: bool = False) -> dict[str, Any]:
     ) else None
     if refresh or c is None:
         rows = run_query(f"""
-          SELECT c.cliente_id, c.nome, c.uc_catalog, c.stato,
+          SELECT c.cliente_id, c.nome, c.uc_catalog, c.drive_connection, c.stato,
                  a.piano_id, a.stato AS stato_abb, u.bloccato_at
           FROM {CONFIG_SCHEMA}.clienti_utenti u
           JOIN {CONFIG_SCHEMA}.clienti c ON c.cliente_id = u.cliente_id
@@ -1023,9 +1025,13 @@ def _ctx_cliente(request: Request, refresh: bool = False) -> dict[str, Any]:
                 detail="nessun abbonamento attivo: rinnovarlo per accedere all'app",
             )
         cliente_id, uc_catalog, nome = c["cliente_id"], c["uc_catalog"], c["nome"]
+        # Connettore Google Drive del cliente (config.clienti.drive_connection):
+        # presente → il pannello Elaborazione mostra anche l'avvio per le
+        # cartelle Drive; assente → l'elaborazione parte solo dagli upload UI.
+        drive_connection = c.get("drive_connection") or None
     else:
         attivi = run_query(
-            f"SELECT cliente_id, nome, uc_catalog FROM {CONFIG_SCHEMA}.clienti "
+            f"SELECT cliente_id, nome, uc_catalog, drive_connection FROM {CONFIG_SCHEMA}.clienti "
             f"WHERE stato = 'attivo' LIMIT 2"
         )
         if len(attivi) != 1:
@@ -1043,6 +1049,7 @@ def _ctx_cliente(request: Request, refresh: bool = False) -> dict[str, Any]:
         cliente_id, uc_catalog, nome = (
             attivi[0]["cliente_id"], attivi[0]["uc_catalog"], attivi[0]["nome"]
         )
+        drive_connection = attivi[0].get("drive_connection") or None
     if (
         not refresh
         and cliente_id in _cliente_cache
@@ -1050,12 +1057,24 @@ def _ctx_cliente(request: Request, refresh: bool = False) -> dict[str, Any]:
     ):
         return _cliente_cache[cliente_id]["ctx"]
     frows = run_query(f"""
-      SELECT fonte, raw_table, header_table, dettaglio_table, fornitore_col
+      SELECT fonte, raw_table, header_table, dettaglio_table, fornitore_col, fornitori
       FROM {CONFIG_SCHEMA}.fonti_cliente
       WHERE cliente_id = '{_esc_sql(cliente_id)}' AND attivo = true
       ORDER BY fonte
     """)
-    fonti_cfg = {r["fonte"]: dict(r) for r in frows}
+    fonti_cfg: dict[str, dict[str, Any]] = {}
+    for r in frows:
+        cfg = dict(r)
+        # fornitori: JSON in colonna (chiave fornitore → keywords, sources,
+        # instructions) — serve alla verifica fonte↔PDF dell'upload ETL
+        # (routers/etl.py) e alla detection del notebook 01, che legge la
+        # stessa colonna. Parsing tollerante: stringa JSON dal warehouse,
+        # già dict, o assente.
+        try:
+            cfg["fornitori"] = json.loads(cfg.get("fornitori") or "{}")
+        except Exception:
+            cfg["fornitori"] = {}
+        fonti_cfg[cfg["fonte"]] = cfg
     piano = _piano_attivo(cliente_id)
     max_fonti = (piano or {}).get("max_fonti")
     fonti_eccessive = max(0, len(fonti_cfg) - int(max_fonti)) if max_fonti is not None else 0
@@ -1063,6 +1082,7 @@ def _ctx_cliente(request: Request, refresh: bool = False) -> dict[str, Any]:
         "cliente_id": cliente_id,
         "nome": nome,
         "catalog": uc_catalog,
+        "drive_connection": drive_connection,
         "piano": piano,
         "fonti": fonti_cfg,
         "tipi": _ctx_tipi(uc_catalog, fonti_cfg),
@@ -1172,6 +1192,10 @@ def get_fonti(request: Request, refresh: bool = False):
         "cliente_id": ctx["cliente_id"],
         "descrizione": None,
         "catalog": ctx["catalog"],
+        # Connettore Google Drive del cliente (config.clienti.drive_connection):
+        # il pannello Elaborazione mostra l'avvio per le cartelle Drive solo
+        # se è configurato; senza, l'elaborazione parte solo dagli upload UI.
+        "drive_connection": ctx.get("drive_connection"),
         "piano": {
             "piano_id": piano.get("piano_id"),
             "nome": piano.get("nome"),
@@ -1555,7 +1579,10 @@ def conferma_revisione(request: Request, payload: dict[str, Any]):
     Registra la business key (bk) del documento, fonte, utente e timestamp nella
     tabella delle revisioni con stato 'confermato' (MERGE idempotente: anche un
     documento rigettato può essere riconfermato). I confermati compaiono nelle
-    dashboard: le cache delle fonti toccate vengono invalidate subito.
+    dashboard: le cache delle fonti toccate vengono invalidate subito. I PDF
+    caricati via UI (volume di staging uploads) sono eliminati alla conferma:
+    il documento vive nei dati raw/cur, il file non occupa più spazio su
+    Databricks.
     """
     ctx = _ctx_cliente(request)
     user = _request_user(request)
@@ -1623,20 +1650,27 @@ def conferma_revisione(request: Request, payload: dict[str, Any]):
     _bollette_cache.pop(f"{ctx['cliente_id']}:overview", None)
     _invalidate_analisi(ctx["cliente_id"])
     _api_cache_invalidate(ctx["cliente_id"], "revisione", "scadenze")
-    logger.info("Confermate %d revisioni (utente=%s)", len(val), user)
+    # Upload: ora che il documento è deciso, il PDF caricato via UI esce dal
+    # volume di staging (non occupa più spazio su Databricks; i dati estratti
+    # restano in raw/cur). Best-effort: la decisione NON fallisce se la Files
+    # API ha un problema (la purge TTL farebbe comunque pulizia più avanti).
+    eliminati = uploads_service.delete_uploads(fp for _bk, _fo, fp in val)
+    logger.info("Confermate %d revisioni (utente=%s, upload eliminati=%d)", len(val), user, eliminati)
     _audit(user, "revisione_conferma", ctx["cliente_id"],
-           dettaglio=f"{len(val)} documenti", ip=_client_ip(request))
-    return {"confermati": len(val)}
+           dettaglio=f"{len(val)} documenti, upload eliminati {eliminati}", ip=_client_ip(request))
+    return {"confermati": len(val), "upload_eliminati": eliminati}
 
 
 @app.post("/api/revisione/rigetta")
 def rigetta_revisione(request: Request, payload: dict[str, Any]):
     """Rigetta uno o più documenti estratti: escono dalle dashboard.
 
-    Stesso payload della conferma ({conferme: [{bk, fonte}]}), stato
+    Stesso payload della conferma ({conferme: [{bk, fonte, file_path}]}), stato
     'rigettato' (MERGE idempotente). Il documento resta in cur (i dati non si
     cancellano mai) ma non compare più nelle dashboard né nella coda; il
-    rigetto è reversibile riconfermando via /api/revisione/conferma.
+    rigetto è reversibile riconfermando via /api/revisione/conferma. Come per
+    la conferma, i PDF caricati via UI sono eliminati dal volume di staging
+    alla decisione.
     """
     ctx = _ctx_cliente(request)
     user = _request_user(request)
@@ -1686,10 +1720,13 @@ def rigetta_revisione(request: Request, payload: dict[str, Any]):
     _bollette_cache.pop(f"{ctx['cliente_id']}:overview", None)
     _invalidate_analisi(ctx["cliente_id"])
     _api_cache_invalidate(ctx["cliente_id"], "revisione", "scadenze")
-    logger.info("Rigettate %d revisioni (utente=%s)", len(val), user)
+    # Upload: come la conferma, il PDF caricato via UI esce dal volume di
+    # staging alla decisione (best-effort, vedi conferma_revisione).
+    eliminati = uploads_service.delete_uploads(fp for _bk, _fo, fp in val)
+    logger.info("Rigettate %d revisioni (utente=%s, upload eliminati=%d)", len(val), user, eliminati)
     _audit(user, "revisione_rigetta", ctx["cliente_id"],
-           dettaglio=f"{len(val)} documenti", ip=_client_ip(request))
-    return {"rigettati": len(val)}
+           dettaglio=f"{len(val)} documenti, upload eliminati {eliminati}", ip=_client_ip(request))
+    return {"rigettati": len(val), "upload_eliminati": eliminati}
 
 
 # --- Scadenze dei documenti del cliente ---

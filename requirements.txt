@@ -4,6 +4,9 @@ uvicorn==0.54.0
 python-multipart==0.0.32
 aiofiles==23.2.1
 databricks-sdk>=0.45.0
+# Testo dei PDF caricati dall'UI per la verifica fonte↔PDF dell'upload ETL
+# (backend/routers/etl.py — stesso parser del notebook 01_Estrazione_Raw)
+pypdf>=7.0
 openpyxl==3.1.5
 reportlab==4.4.4
 # Redis opzionale (backend/redis_store.py): attivo solo con REDIS_URL,
