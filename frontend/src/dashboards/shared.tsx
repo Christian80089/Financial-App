@@ -239,10 +239,20 @@ export const deltaEuro = (attuale: number, riferimento: number | null | undefine
 export const deltaEuroOpt = (attuale: number | null, riferimento: number | null): DeltaEuro =>
   attuale === null ? { abs: null, pct: null } : deltaEuro(attuale, riferimento)
 
-// Delta renderizzato con freccia, segno, Δ€ e Δ%: il colore non è l'unica
-// informazione (freccia ↑/↓ + segno + testo). goodUp inverte il giudizio
-// (es. per le entrate un aumento è positivo).
-export function Delta({ d, goodUp = false }: { d: DeltaEuro; goodUp?: boolean }) {
+// Delta renderizzato con freccia, segno, Δ assoluto e Δ%: il colore non è
+// l'unica informazione (freccia ↑/↓ + segno + testo). goodUp inverte il
+// giudizio (es. per le entrate un aumento è positivo). fmt formatta il Δ
+// assoluto: default eur (€); passare un formato con unità per i delta NON
+// in valuta (es. consumi in kWh/Smc, prezzo medio in €/unità).
+export function Delta({
+  d,
+  goodUp = false,
+  fmt,
+}: {
+  d: DeltaEuro
+  goodUp?: boolean
+  fmt?: (v: number) => string
+}) {
   if (d.abs === null) return <span className="delta-nd">n.d.</span>
   const up = d.abs > 0
   const cls = d.abs === 0 ? 'delta-flat' : up === goodUp ? 'delta-good' : 'delta-bad'
@@ -252,7 +262,7 @@ export function Delta({ d, goodUp = false }: { d: DeltaEuro; goodUp?: boolean })
   return (
     <span className={cls}>
       {freccia} {segno}
-      {eur(d.abs)}
+      {(fmt ?? eur)(d.abs)}
       {pct}
     </span>
   )

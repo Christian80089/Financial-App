@@ -984,10 +984,10 @@ export default function Dashboard({ tipo }: { tipo: 'luce' | 'gas' | 'acqua' | '
                 {kpis.avgPrice !== null ? `${decFmt(kpis.avgPrice)} ${cfg.unitaPrezzo}` : '—'}
               </span>
             </div>
-            {/* Conteggio documenti: nascosto per acqua, tari, condominio, aci e
-                assicurazioni (richiesta 14/12/2026: duplicava il conteggio del
-                sottotitolo) */}
-            {!['acqua', 'tari', 'condominio', 'aci', 'assicurazioni'].includes(tipo) && (
+            {/* Conteggio documenti: nascosto per tutte le fonti tranne
+                internet (richieste 14/12 e 22/12/2026: duplicava il conteggio
+                del sottotitolo sotto il nome della dashboard) */}
+            {tipo === 'internet' && (
               <div className="kpi">
                 <span className="kpi-label">{tipo === 'internet' ? 'Fatture' : 'Bollette'}</span>
                 <span className="kpi-value">{kpis.n}</span>
@@ -1271,11 +1271,11 @@ export default function Dashboard({ tipo }: { tipo: 'luce' | 'gas' | 'acqua' | '
                           {!confronto.annuale && (
                             <>
                               <td className="right">{confronto.prev && confronto.prev.consumo > 0 ? cfg.fmt(confronto.prev.consumo) : 'n.d.'}</td>
-                              <td className="right"><Delta d={confronto.consumo.dPrev} /></td>
+                              <td className="right"><Delta d={confronto.consumo.dPrev} fmt={(v) => `${cfg.fmt(v)} ${cfg.unita}`} /></td>
                             </>
                           )}
                           <td className="right">{confronto.yoy && confronto.yoy.consumo > 0 ? cfg.fmt(confronto.yoy.consumo) : 'n.d.'}</td>
-                          <td className="right"><Delta d={confronto.consumo.dYoy} /></td>
+                          <td className="right"><Delta d={confronto.consumo.dYoy} fmt={(v) => `${cfg.fmt(v)} ${cfg.unita}`} /></td>
                         </tr>
                       )}
                       {!cfg.senzaConsumo && (
@@ -1285,11 +1285,11 @@ export default function Dashboard({ tipo }: { tipo: 'luce' | 'gas' | 'acqua' | '
                           {!confronto.annuale && (
                             <>
                               <td className="right">{confronto.prev && confronto.prev.consumo > 0 ? decFmt(confronto.prev.eur / confronto.prev.consumo) : 'n.d.'}</td>
-                              <td className="right"><Delta d={confronto.prezzo.dPrev} /></td>
+                              <td className="right"><Delta d={confronto.prezzo.dPrev} fmt={(v) => `${decFmt(v)} ${cfg.unitaPrezzo}`} /></td>
                             </>
                           )}
                           <td className="right">{confronto.yoy && confronto.yoy.consumo > 0 ? decFmt(confronto.yoy.eur / confronto.yoy.consumo) : 'n.d.'}</td>
-                          <td className="right"><Delta d={confronto.prezzo.dYoy} /></td>
+                          <td className="right"><Delta d={confronto.prezzo.dYoy} fmt={(v) => `${decFmt(v)} ${cfg.unitaPrezzo}`} /></td>
                         </tr>
                       )}
                     </tbody>

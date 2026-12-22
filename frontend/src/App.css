@@ -2233,10 +2233,19 @@ select:focus-visible {
   font-size: 0.8rem;
 }
 
+/* Colonne fisse a 2: le coppie di campi restano allineate sulla stessa
+   riga (es. Email primo account + Password) a ogni larghezza; l'auto-fit
+   spezzava le coppie in modo variabile (5 colonne → password orfana). */
 .admin-form-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
+}
+
+@media (max-width: 768px) {
+  .admin-form-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 .admin-action-row {
