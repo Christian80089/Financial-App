@@ -227,11 +227,18 @@ export default function Dashboard({ tipo }: { tipo: 'luce' | 'gas' | 'acqua' | '
   // Budget della fonte via TanStack Query (errore non bloccante: la card
   // mostra n.d., come il vecchio fallback a righe vuote).
   const budgetFonteQ = useBudgetFonte<BudgetRow>(tipo)
-  const budgetRighe = budgetFonteQ.data
-    ? (budgetFonteQ.data.righe ?? [])
-    : budgetFonteQ.isError
-      ? []
-      : null
+  // In un proprio useMemo: l'inizializzazione condizionale inline cambiava
+  // l'identità di budgetRighe a ogni render, invalidando di continuo i memo
+  // del budget (warning react-hooks/exhaustive-deps in CI) e ricalcolandoli.
+  const budgetRighe = useMemo(
+    () =>
+      budgetFonteQ.data
+        ? budgetFonteQ.data.righe ?? []
+        : budgetFonteQ.isError
+          ? []
+          : null,
+    [budgetFonteQ.data, budgetFonteQ.isError],
+  )
 
   // Raggruppamento dei documenti: per fornitore (default) o per la chiave
   // alternativa del tipo (es. targa per ACI)

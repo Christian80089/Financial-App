@@ -12,6 +12,7 @@ Nessuna dipendenza esterna: uploads_service, datasource e le dipendenze
 bindate via bind() sono mockati con monkeypatch (pattern di test_api.py).
 """
 from datetime import datetime, timedelta, timezone
+from io import BytesIO
 import time
 
 import backend.main as main
@@ -316,8 +317,6 @@ def test_upload_quota_piano_entro_limite_ok(client, monkeypatch):
 # --- Verifica fonte↔PDF: ogni PDF caricato deve appartenere alla fonte
 # selezionata (PDF VERI generati con reportlab, testo estratto con pypdf —
 # lo stesso parser del backend e del notebook 01) ---
-
-from io import BytesIO
 
 
 def _pdf_con_testo(testo: str) -> bytes:

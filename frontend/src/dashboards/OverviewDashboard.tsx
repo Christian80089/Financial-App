@@ -443,6 +443,12 @@ export default function OverviewDashboard({
   const budgetConsumo = budgetQ.data ?? null
   const budgetLoading = budgetQ.isPending
   const budgetErrore = msgErroreQuery(budgetQ.error)
+  // Impostazione del budget complessivo del mese (POST /api/budget senza
+  // fonte = 'totale'): il tetto autonomo non è impostabile dalla card di
+  // nessuna fonte, senza questo form residuo e utilizzo restano n.d.
+  const [budgetTotInput, setBudgetTotInput] = useState('')
+  const [budgetTotBusy, setBudgetTotBusy] = useState(false)
+  const [budgetTotMsg, setBudgetTotMsg] = useState<string | null>(null)
   // Obiettivi di risparmio (elenco + form di creazione) via TanStack Query:
   // le mutazioni qui sotto invalidano la chiave ['obiettivi'] e l'elenco si
   // ricarica da solo.
@@ -536,6 +542,35 @@ export default function OverviewDashboard({
     }
   }
 
+  // Salvataggio/azzera del budget complessivo del mese (fonte 'totale'):
+  // dopo il POST la chiave ['budget-consumo', anno, mese] viene invalidata e
+  // le mini-card (budget, speso, residuo, utilizzo) si ricalcolano da sole.
+  const salvaBudgetTotale = async (valRaw?: string) => {
+    if (budgetTotBusy) return
+    const val = (valRaw ?? budgetTotInput).trim()
+    setBudgetTotBusy(true)
+    setBudgetTotMsg(null)
+    try {
+      const j = await apiFetch<{ budget_eur?: number | null }>('/api/budget', {
+        method: 'POST',
+        body: {
+          anno: budgetAnno,
+          mese: budgetMese,
+          budget_eur: val === '' ? null : Number(val.replace(',', '.')),
+        },
+      })
+      setBudgetTotInput('')
+      setBudgetTotMsg(
+        j.budget_eur != null ? '✅ Budget complessivo salvato' : '✅ Budget complessivo rimosso',
+      )
+      void queryClient.invalidateQueries({ queryKey: ['budget-consumo', budgetAnno, budgetMese] })
+    } catch (e) {
+      setBudgetTotMsg(`❌ ${e instanceof Error ? e.message : 'errore di rete'}`)
+    } finally {
+      setBudgetTotBusy(false)
+    }
+  }
+
   // Budget consuntivo: riepilogo complessivo del MESE a mini-card (budget,
   // speso, residuo, utilizzo con barra colorata per stato) — distinto dai
   // budget delle singole fonti, non ne è la somma — poi la tabella per fonte
@@ -608,6 +643,33 @@ export default function OverviewDashboard({
           Il budget complessivo è un tetto autonomo sulle uscite del mese: NON è la somma dei
           budget delle fonti (le fonti annuali, inoltre, coprono l'intero anno).
         </p>
+        <div className="budget-edit">
+          <input
+            value={budgetTotInput}
+            onChange={(e) => setBudgetTotInput(e.target.value)}
+            placeholder={`tetto € su tutte le uscite di ${MESI[bdati.mese - 1]} ${bdati.anno}`}
+            inputMode="decimal"
+            aria-label="Budget complessivo del mese in euro"
+            title="Imposta o azzera il tetto complessivo del mese selezionato (fonte 'totale'): non è la somma dei budget delle fonti"
+          />
+          <button
+            className="etl-btn rev-btn"
+            disabled={budgetTotBusy || budgetTotInput.trim() === ''}
+            onClick={() => void salvaBudgetTotale()}
+          >
+            {budgetTotBusy ? '⏳' : 'Imposta'}
+          </button>
+          {tot.budget_eur !== null && (
+            <button
+              className="etl-btn rev-btn rev-btn-reject"
+              disabled={budgetTotBusy}
+              onClick={() => void salvaBudgetTotale('')}
+            >
+              Azzera
+            </button>
+          )}
+          {budgetTotMsg && <span className="kpi-sub">{budgetTotMsg}</span>}
+        </div>
         <div className="table-wrapper">
           <table className="bollette-table">
             <thead>
@@ -1012,6 +1074,10 @@ export default function OverviewDashboard({
       mesi: chiavi,
       prev,
       yoy,
+      // Chiavi dei mesi di riferimento MoM/YoY: servono nel render per dire
+      // QUALE mese manca quando il delta non è calcolabile.
+      prevKey: chiavePrec,
+      yoyKey: chiaveYoY,
       dPrev: {
         entrate: deltaEuroOpt(last.esiste ? last.entrate : null, prev?.entrate ?? null),
         uscite: deltaEuroOpt(last.esiste ? last.uscite : null, prev?.uscite ?? null),
@@ -1554,10 +1620,30 @@ export default function OverviewDashboard({
             </span>
             <span className="kpi-value">{mom.last.esiste ? eur(mom.last.uscite) : 'n.d.'}</span>
             <span className="kpi-sub">
-              vs mese prec.: <Delta d={mom.dPrev.uscite} />
+              vs mese prec.:{' '}
+              {mom.dPrev.uscite.abs === null ? (
+                <span className="delta-nd">
+                  n.d.{' '}
+                  {!mom.last.esiste
+                    ? '(mese senza dati)'
+                    : `(nessun dato a ${monthLabel(mom.prevKey)})`}
+                </span>
+              ) : (
+                <Delta d={mom.dPrev.uscite} />
+              )}
             </span>
             <span className="kpi-sub">
-              vs anno prec.: <Delta d={mom.dYoy.uscite} />
+              vs anno prec.:{' '}
+              {mom.dYoy.uscite.abs === null ? (
+                <span className="delta-nd">
+                  n.d.{' '}
+                  {!mom.last.esiste
+                    ? '(mese senza dati)'
+                    : `(nessun dato a ${monthLabel(mom.yoyKey)})`}
+                </span>
+              ) : (
+                <Delta d={mom.dYoy.uscite} />
+              )}
             </span>
           </div>
         )}
@@ -1630,7 +1716,13 @@ export default function OverviewDashboard({
           >
             Top 3 aumenti (vs mese prec.)
           </span>
-          {topAumenti.length === 0 ? (
+          {!mom.last.esiste ? (
+            <span className="kpi-value kpi-value-sm">n.d. (mese senza dati)</span>
+          ) : !mom.prev ? (
+            <span className="kpi-value kpi-value-sm">
+              n.d. (nessun dato a {monthLabel(mom.prevKey)})
+            </span>
+          ) : topAumenti.length === 0 ? (
             <span className="kpi-value kpi-value-sm">Nessun aumento</span>
           ) : (
             topAumenti.map((t) => (
