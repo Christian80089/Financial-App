@@ -151,6 +151,10 @@ def get_consumo(request: Request, anno: int, mese: int):
     dell'intero anno. Include anche le fonti attive SENZA budget, con lo
     speso, così si vede dove manca un tetto di spesa. `senza_budget` non è
     un errore: segnala l'assenza del tetto da impostare.
+
+    Il totale complessivo usa il tetto esplicito ('totale'); se mai impostato,
+    è una STIMA dai budget delle fonti (mensili interi + 1/12 degli annuali),
+    marcata `derivato: true` per distinguerla in UI.
     """
     if _ctx_cliente is None:
         raise RuntimeError("router budget non inizializzato: bind() non chiamato da main.py")
@@ -240,16 +244,27 @@ def get_consumo(request: Request, anno: int, mese: int):
             "stato": "senza_budget",
         })
     totale_speso = round(speso.get("mese", 0.0), 2)
+    # Budget complessivo: tetto esplicito (riga 'totale' di budget_mensile)
+    # oppure, se mai impostato, stima dai budget delle fonti (mensili interi
+    # + 1/12 delle fonti annuali) così le card sono sempre leggibili.
+    # 'derivato' segnala alla UI quale dei due è mostrato.
+    budget_derivato: float | None = None
+    if budget_totale is None:
+        mensili = sum(b for f, b in budget_map.items() if f not in (_budget_annuali or set()))
+        annuali = sum(b / 12 for f, b in budget_map.items() if f in (_budget_annuali or set()))
+        budget_derivato = round(mensili + annuali, 2) or None
+    budget_effettivo = budget_totale if budget_totale is not None else budget_derivato
     payload = {
         "anno": anno,
         "mese": mese,
         "totale": {
-            "budget_eur": budget_totale,
+            "budget_eur": budget_effettivo,
+            "derivato": budget_totale is None and budget_derivato is not None,
             "speso_eur": totale_speso,
-            "residuo_eur": round(budget_totale - totale_speso, 2) if budget_totale is not None else None,
-            "utilizzo_pct": round(100 * totale_speso / budget_totale, 1)
-            if (budget_totale is not None and budget_totale > 0) else None,
-            "stato": _stato(budget_totale, totale_speso),
+            "residuo_eur": round(budget_effettivo - totale_speso, 2) if budget_effettivo is not None else None,
+            "utilizzo_pct": round(100 * totale_speso / budget_effettivo, 1)
+            if (budget_effettivo is not None and budget_effettivo > 0) else None,
+            "stato": _stato(budget_effettivo, totale_speso),
         },
         "righe": righe,
         "n": len(righe),

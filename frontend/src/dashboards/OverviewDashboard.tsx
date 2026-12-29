@@ -310,6 +310,9 @@ const serializePeriodiConfronto = (righe: PeriodoConfrontoInput[]): string =>
 // vs speso reale, finestra del mese o dell'anno per le fonti annuali.
 interface BudgetConsumoTotale {
   budget_eur: number | null
+  // true quando il tetto complessivo non è impostato e il valore è la stima
+  // dai budget delle fonti (mensili interi + 1/12 degli annuali)
+  derivato?: boolean
   speso_eur: number | null
   residuo_eur: number | null
   utilizzo_pct: number | null
@@ -619,6 +622,9 @@ export default function OverviewDashboard({
               Budget complessivo — {MESI[bdati.mese - 1]} {bdati.anno}
             </span>
             <b>{tot.budget_eur !== null ? eur(tot.budget_eur) : 'n.d.'}</b>
+            {tot.derivato && (
+              <span className="hint nw">stima dai budget delle fonti (annuali ÷ 12)</span>
+            )}
           </div>
           <div className="budget-totale-item">
             <span>Speso</span>
@@ -640,8 +646,8 @@ export default function OverviewDashboard({
           </div>
         </div>
         <p className="budget-totale-note hint">
-          Il budget complessivo è un tetto autonomo sulle uscite del mese: NON è la somma dei
-          budget delle fonti (le fonti annuali, inoltre, coprono l'intero anno).
+          Il tetto complessivo impostato è autonomo sulle uscite del mese; se non lo imposti, la
+          card mostra la stima dai budget delle fonti (mensili + 1/12 degli annuali).
         </p>
         <div className="budget-edit">
           <input

@@ -106,6 +106,7 @@ def test_consumo_fonte_mensile_usa_speso_del_mese(client, budget_mock):
     assert riga["stato"] == "sotto"
     # il totale complessivo del mese somma SOLO la finestra 'mese'
     assert body["totale"]["budget_eur"] == 300
+    assert body["totale"]["derivato"] is False  # tetto esplicito, non stima
     assert body["totale"]["speso_eur"] == 43.78
     assert body["n"] == 1
 
@@ -129,6 +130,26 @@ def test_consumo_fonte_annuale_usa_speso_dell_anno(client, budget_mock):
     assert riga["stato"] == "sotto"
     # il mese (30) resta nel totale complessivo del mese
     assert body["totale"]["speso_eur"] == 30.0
+
+
+def test_consumo_totale_derivato_dai_budget_fonti(client, budget_mock):
+    """Senza tetto esplicito il complessivo è la stima dai budget delle fonti:
+    mensili interi + 1/12 degli annuali, marcata 'derivato' in UI."""
+    budget_mock["budget_righe"].extend(
+        [
+            {"fonte": "luce", "mese": 11, "budget_eur": 100},
+            {"fonte": "tari", "mese": 0, "budget_eur": 360},
+        ]
+    )
+    budget_mock["speso_righe"].append({"fonte": "luce", "finestra": "mese", "speso": 30.0})
+    body = _get(client, anno=2026, mese=11).json()
+    tot = body["totale"]
+    assert tot["derivato"] is True
+    assert tot["budget_eur"] == 130.0  # 100 (mensile) + 360/12 (annuale)
+    assert tot["speso_eur"] == 30.0
+    assert tot["residuo_eur"] == 100.0
+    assert tot["utilizzo_pct"] == 23.1
+    assert tot["stato"] == "sotto"
 
 
 def test_consumo_fonte_con_spesa_senza_budget(client, budget_mock):
