@@ -310,3 +310,104 @@ def elimina_obiettivo(request: Request, id: str):
            dettaglio=f"id={ident}", ip=_client_ip(request))
     logger.info("Obiettivo rimosso: id=%s cliente=%s utente=%s", ident, ctx["cliente_id"], user)
     return {"id": id, "eliminato": True}
+
+
+@router.put("")
+def modifica_obiettivo(request: Request, payload: dict[str, Any]):
+    """Modifica un obiettivo esistente: {id, nome?, importo_target_eur?,
+    data_inizio?, data_target?, note?}.
+
+    I campi assenti restano invariati (merge con la riga attuale); stesse
+    regole della creazione: nome unico tra gli ALTRI obiettivi, target
+    1..10M, data_target successiva a data_inizio. Cambiare data_inizio
+    sposta la finestra del netto cumulato (il Risparmiato si ricalcola da
+    solo alla prossima GET, la cache 60s è invalidata qui). Audit come
+    creazione/eliminazione.
+    """
+    if _ctx_cliente is None:
+        raise RuntimeError("router obiettivi non inizializzato: bind() non chiamato da main.py")
+    ctx = _ctx_cliente(request)
+    user = _request_user(request)
+    _ensure_table()
+    cliente = _esc_sql(ctx["cliente_id"])
+    ident = _esc_sql(str(payload.get("id") or "").strip())
+    if not ident:
+        raise HTTPException(status_code=400, detail="id obbligatorio")
+    try:
+        attuali = run_query(
+            f"SELECT nome, importo_target_eur, "
+            f"CAST(data_inizio AS STRING) AS data_inizio, "
+            f"CAST(data_target AS STRING) AS data_target, note "
+            f"FROM {_OBIETTIVI_TABLE} WHERE cliente_id = '{cliente}' AND id = '{ident}'"
+        )
+    except Exception as exc:
+        raise _internal_error("Errore lettura obiettivo", exc)
+    if not attuali:
+        raise HTTPException(status_code=404, detail="obiettivo non trovato")
+    riga = attuali[0]
+
+    # Merge dei campi: assente o vuoto = valore attuale (nota: il campo note
+    # vuoto esplicito cancella la nota solo se il payload lo contiene).
+    nome = str(payload.get("nome") or "").strip() or str(riga.get("nome") or "")
+    if "note" in payload:
+        note = str(payload.get("note") or "").strip()
+    else:
+        note = str(riga.get("note") or "").strip()
+    if not 1 <= len(nome) <= _MAX_NOME:
+        raise HTTPException(status_code=400, detail=f"nome obbligatorio (max {_MAX_NOME} caratteri)")
+    if len(note) > _MAX_NOTE:
+        raise HTTPException(status_code=400, detail=f"note troppo lunghe (max {_MAX_NOTE} caratteri)")
+    if "importo_target_eur" in payload:
+        try:
+            target = round(float(payload.get("importo_target_eur")), 2)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="importo_target_eur deve essere numerico")
+        if not _MIN_TARGET <= target <= _MAX_TARGET:
+            raise HTTPException(status_code=400, detail="importo_target_eur deve essere tra 1 e 10.000.000")
+    else:
+        target = round(float(riga.get("importo_target_eur") or 0), 2)
+    inizio = _parse_data(
+        payload.get("data_inizio") or str(riga.get("data_inizio") or ""), "data_inizio"
+    )
+    fine = _parse_data(
+        payload.get("data_target") or str(riga.get("data_target") or ""), "data_target"
+    )
+    if not date(2000, 1, 1) <= inizio <= date(2100, 12, 31):
+        raise HTTPException(status_code=400, detail="data_inizio (2000-2100) non valida")
+    if fine <= inizio:
+        raise HTTPException(status_code=400, detail="data_target deve essere successiva a data_inizio")
+    # Nome unico tra gli ALTRI obiettivi (il proprio resta suo).
+    try:
+        altri = run_query(
+            f"SELECT nome FROM {_OBIETTIVI_TABLE} "
+            f"WHERE cliente_id = '{cliente}' AND id <> '{ident}'"
+        )
+    except Exception as exc:
+        raise _internal_error("Errore controllo obiettivi esistenti", exc)
+    if nome.lower() in {str(r.get("nome") or "").strip().lower() for r in altri}:
+        raise HTTPException(status_code=400, detail=f"esiste già un obiettivo chiamato {nome!r}")
+    try:
+        run_query(
+            f"UPDATE {_OBIETTIVI_TABLE} SET "
+            f"nome = '{_esc_sql(nome)}', importo_target_eur = {target}, "
+            f"data_inizio = DATE '{inizio.isoformat()}', "
+            f"data_target = DATE '{fine.isoformat()}', note = '{_esc_sql(note)}' "
+            f"WHERE cliente_id = '{cliente}' AND id = '{ident}'"
+        )
+    except Exception as exc:
+        raise _internal_error("Errore modifica obiettivo", exc)
+    invalidate(ctx["cliente_id"])
+    _audit(user, "obiettivo_modifica", ctx["cliente_id"],
+           dettaglio=f"id={ident} → {nome} {target:.2f} {inizio.isoformat()}..{fine.isoformat()}",
+           ip=_client_ip(request))
+    logger.info("Obiettivo modificato: id=%s (%s, %.2f, %s..%s) cliente=%s utente=%s",
+                ident, nome, target, inizio.isoformat(), fine.isoformat(), ctx["cliente_id"], user)
+    return {
+        "id": ident,
+        "nome": nome,
+        "importo_target_eur": target,
+        "data_inizio": inizio.isoformat(),
+        "data_target": fine.isoformat(),
+        "note": note,
+        "modificato": True,
+    }

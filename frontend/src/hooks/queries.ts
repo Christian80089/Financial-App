@@ -240,7 +240,7 @@ export const useBudgetConsumo = <T,>(anno: number, mese: number) =>
   })
 
 // Obiettivi di risparmio (elenco con progresso aggiornato a oggi): le
-// mutazioni di creazione/eliminazione invalidano la chiave.
+// mutazioni di creazione/modifica/eliminazione invalidano la chiave.
 export const useObiettivi = <T,>() =>
   useQuery({
     queryKey: ['obiettivi'],

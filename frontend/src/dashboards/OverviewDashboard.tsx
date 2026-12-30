@@ -463,6 +463,13 @@ export default function OverviewDashboard({
   const [obiettivoImporto, setObiettivoImporto] = useState('')
   const [obiettivoData, setObiettivoData] = useState('')
   const [obiettiviBusy, setObiettiviBusy] = useState(false)
+  // Modifica di una riga esistente (✎): null = form in creazione. Il ✎ riempie
+  // il form con i valori dell'obiettivo e il bottone diventa Salva; Dal (data
+  // inizio) e Note si editano solo in modifica perché il Risparmiato conta il
+  // netto cumulato dalla data_inizio.
+  const [obiettivoEditId, setObiettivoEditId] = useState<string | null>(null)
+  const [obiettivoInizio, setObiettivoInizio] = useState('')
+  const [obiettivoNote, setObiettivoNote] = useState('')
   // Notifica toast delle azioni sugli obiettivi (creazione/eliminazione):
   // non è più testo inline nella card, fluttua in basso a destra e scompare
   // da sola dopo 4 secondi; la variante errore è rossa.
@@ -538,6 +545,63 @@ export default function OverviewDashboard({
     } catch (e) {
       notificaObiettivi(
         e instanceof Error ? e.message : 'errore eliminazione obiettivo',
+        'err'
+      )
+    } finally {
+      setObiettiviBusy(false)
+    }
+  }
+  // ✎ di una riga: il form di creazione si riempie con i valori attuali
+  // (nome, target, data target, data inizio, note) e passa in modalità
+  // modifica; la riga in modifica è evidenziata e il ✎ resta inattivo.
+  const iniziaModifica = (o: Obiettivo) => {
+    setObiettivoEditId(o.id)
+    setObiettivoNome(o.nome)
+    setObiettivoImporto(String(o.importo_target_eur))
+    setObiettivoData(o.data_target)
+    setObiettivoInizio(o.data_inizio)
+    setObiettivoNote(o.note ?? '')
+    setObiettiviMsg(null)
+  }
+  // Annulla la modifica: form vuoto e bottone torna ad Aggiungi.
+  const annullaModifica = () => {
+    setObiettivoEditId(null)
+    setObiettivoNome('')
+    setObiettivoImporto('')
+    setObiettivoData('')
+    setObiettivoInizio('')
+    setObiettivoNote('')
+  }
+  // PUT di salvataggio: i campi assenti restano invariati lato backend; la
+  // query ['obiettivi'] si invalida e la tabella si ricarica da sola.
+  const salvaObiettivo = async () => {
+    const id = obiettivoEditId
+    const nome = obiettivoNome.trim()
+    const target = num(obiettivoImporto)
+    if (!id || !nome || !obiettivoData || target <= 0) {
+      notificaObiettivi('nome, importo e data target sono obbligatori', 'err')
+      return
+    }
+    setObiettiviBusy(true)
+    setObiettiviMsg(null)
+    try {
+      await apiFetch('/api/obiettivi', {
+        method: 'PUT',
+        body: {
+          id,
+          nome,
+          importo_target_eur: target,
+          data_inizio: obiettivoInizio || undefined,
+          data_target: obiettivoData,
+          note: obiettivoNote.trim(),
+        },
+      })
+      void queryClient.invalidateQueries({ queryKey: ['obiettivi'] })
+      annullaModifica()
+      notificaObiettivi('obiettivo aggiornato')
+    } catch (e) {
+      notificaObiettivi(
+        e instanceof Error ? e.message : 'errore modifica obiettivo',
         'err'
       )
     } finally {
@@ -754,7 +818,8 @@ export default function OverviewDashboard({
   }
 
   // Obiettivi di risparmio: barra di progresso con percentuale (colore per
-  // stato), stato in pill e azione di eliminazione per riga.
+  // stato), stato in pill, azioni di modifica (✎, riempie il form sopra) e
+  // eliminazione per riga; la riga in modifica è evidenziata.
   const renderObiettivi = () => {
     const odati = obiettiviDati
     if (!odati || !odati.righe.length) return null
@@ -778,7 +843,10 @@ export default function OverviewDashboard({
           </thead>
           <tbody>
             {odati.righe.map((o) => (
-              <tr key={o.id}>
+              <tr
+                key={o.id}
+                style={obiettivoEditId === o.id ? { background: '#eef2ff' } : undefined}
+              >
                 <td className="wrap">{o.nome}</td>
                 <td className="right">{eur(o.importo_target_eur)}</td>
                 <td className="right">{eur(o.risparmiato_eur)}</td>
@@ -798,6 +866,16 @@ export default function OverviewDashboard({
                   <span className={`admin-pill ${pill(o.stato)}`}>{STATO_LABEL[o.stato] ?? o.stato}</span>
                 </td>
                 <td>
+                  <button
+                    type="button"
+                    className="filter-reset confronto-periodo-del"
+                    disabled={obiettiviBusy || obiettivoEditId === o.id}
+                    onClick={() => iniziaModifica(o)}
+                    aria-label={`Modifica obiettivo ${o.nome}`}
+                    title="Modifica obiettivo (nome, target, date, note)"
+                  >
+                    ✎
+                  </button>{' '}
                   <button
                     type="button"
                     className="filter-reset confronto-periodo-del"
@@ -2063,14 +2141,46 @@ export default function OverviewDashboard({
               onChange={(e) => setObiettivoData(e.target.value)}
             />
           </label>
+          {obiettivoEditId && (
+            <>
+              <label className="obiettivi-field obiettivi-field-data">
+                <span>Dal</span>
+                <input
+                  type="date"
+                  value={obiettivoInizio}
+                  onChange={(e) => setObiettivoInizio(e.target.value)}
+                  title="Data di inizio: il Risparmiato conta il netto cumulato da questa data"
+                />
+              </label>
+              <label className="obiettivi-field obiettivi-field-nome">
+                <span>Note</span>
+                <input
+                  type="text"
+                  value={obiettivoNote}
+                  onChange={(e) => setObiettivoNote(e.target.value)}
+                  placeholder="opzionali"
+                />
+              </label>
+            </>
+          )}
           <button
             type="button"
             className="etl-btn"
-            onClick={() => void creaObiettivo()}
+            onClick={() => void (obiettivoEditId ? salvaObiettivo() : creaObiettivo())}
             disabled={obiettiviBusy || !obiettivoNome.trim() || !obiettivoData}
           >
-            {obiettiviBusy ? '…' : 'Aggiungi'}
+            {obiettiviBusy ? '…' : obiettivoEditId ? 'Salva' : 'Aggiungi'}
           </button>
+          {obiettivoEditId && (
+            <button
+              type="button"
+              className="etl-btn"
+              onClick={annullaModifica}
+              disabled={obiettiviBusy}
+            >
+              Annulla
+            </button>
+          )}
         </div>
         {obiettiviErrore && <p className="hint">{obiettiviErrore}</p>}
         {obiettiviLoading && <p className="hint">caricamento…</p>}
