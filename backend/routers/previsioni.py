@@ -37,7 +37,6 @@ _ctx_cliente: Callable | None = None          # (request) -> ctx (fail-closed)
 _confermato_sql: Callable | None = None       # (ctx, condizione) -> gate revisioni
 _storico_filtro: Callable | None = None       # (ctx, colonna) -> finestra storico
 _documenti_sql: Callable | None = None       # (ctx) -> UNION documenti cur
-_pagamenti_table: str | None = None          # staging.pagamenti_documenti
 _esc_sql: Callable | None = None              # (s) -> escape literal SQL
 _api_cache_get: Callable | None = None        # (chiave) -> payload | None (TTL 60s)
 _api_cache_put: Callable | None = None        # (chiave, payload) -> None
@@ -53,7 +52,6 @@ def bind(
     confermato_sql: Callable,
     storico_filtro: Callable,
     documenti_sql: Callable,
-    pagamenti_table: str,
     esc_sql: Callable,
     api_cache_get: Callable,
     api_cache_put: Callable,
@@ -66,14 +64,13 @@ def bind(
     """Inietta le dipendenze di main.py. Idempotente: le rotte restituiscono
     RuntimeError finché main.py non ha chiamato bind()."""
     global _ctx_cliente, _confermato_sql, _storico_filtro, _documenti_sql
-    global _pagamenti_table, _esc_sql, _api_cache_get, _api_cache_put
+    global _esc_sql, _api_cache_get, _api_cache_put
     global _bollette_cache, _request_user, _refresh_retry_after
     global _register_refresh, _MANUAL_REFRESH_LIMIT
     _ctx_cliente = ctx_cliente
     _confermato_sql = confermato_sql
     _storico_filtro = storico_filtro
     _documenti_sql = documenti_sql
-    _pagamenti_table = pagamenti_table
     _esc_sql = esc_sql
     _api_cache_get = api_cache_get
     _api_cache_put = api_cache_put
@@ -133,7 +130,7 @@ def _scadenze_future_sql(ctx: dict[str, Any], oggi: date, fine: date) -> str:
     return (
         "SELECT d.fonte, d.fornitore, CAST(d.scadenza AS STRING) AS scadenza, d.importo_eur\n"
         "FROM (\n  " + inner + "\n) d\n"
-        f"LEFT JOIN {_pagamenti_table} pag ON pag.cliente_id = '{_esc_sql(ctx['cliente_id'])}' "
+        f"LEFT JOIN {ctx['catalog']}.staging.pagamenti_documenti pag ON pag.cliente_id = '{_esc_sql(ctx['cliente_id'])}' "
         "AND pag.bk = d.bk AND pag.fonte = d.fonte\n"
         f"WHERE {_confermato_sql(ctx, 'coalesce(rv.bk, rv.file_path) = coalesce(d.bk, d.file_path)')} "
         f"{_storico_filtro(ctx, 'd.data_documento')} "

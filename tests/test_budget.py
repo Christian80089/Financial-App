@@ -52,7 +52,9 @@ def budget_mock(main, monkeypatch):
     monkeypatch.setattr(budget, "_ctx_cliente", fake_ctx)
     monkeypatch.setattr(budget, "_confermato_sql", lambda _ctx, cond: f"AND ({cond})")
     monkeypatch.setattr(budget, "_storico_filtro", lambda _ctx, _col: "")
-    monkeypatch.setattr(budget, "_budget_table", "workspace.staging.budget_mensile")
+    # Tabella budget ricavata dal ctx del cliente (separazione per catalog):
+    # il mock ctx qui sotto usa catalog=workspace, quindi la SQL gira su
+    # workspace.staging.budget_mensile come prima.
     monkeypatch.setattr(
         budget,
         "_budget_annuali",

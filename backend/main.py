@@ -49,6 +49,13 @@ except ImportError:
     from login_page import _LOGIN_PAGE_HTML
     import redis_store
 
+# Sessioni demo in-memory (clienti mock): redirect di datasource.run_query
+# su una copia DuckDB isolata per token di sessione (services.demo_session).
+try:
+    from .services import demo_session  # noqa: E402
+except ImportError:
+    from services import demo_session  # noqa: E402
+
 # --- Logging Setup ---
 logging.basicConfig(
     level=logging.INFO,
@@ -673,11 +680,11 @@ def _header_sql(tipo: str, tipi: dict[str, dict] | None = None, ctx: dict[str, A
         f"FROM {cfg['header_table']} d\n"
         f"LEFT JOIN (\n"
         f"  SELECT coalesce(bk, file_path) AS rev_key, stato AS stato_revisione, confermato_da, confermato_at\n"
-        f"  FROM {_REVISIONI_TABLE} WHERE cliente_id = '{_esc_sql(ctx['cliente_id'])}'\n"
+        f"  FROM {_app_table(ctx, 'revisioni_documenti')} WHERE cliente_id = '{_esc_sql(ctx['cliente_id'])}'\n"
         f") rev ON rev.rev_key = coalesce(d.bk, d.file_path)\n"
         f"LEFT JOIN (\n"
         f"  SELECT bk AS pag_key, fonte AS pag_fonte, stato AS stato_pagamento, data_pagamento\n"
-        f"  FROM {_PAGAMENTI_TABLE} WHERE cliente_id = '{_esc_sql(ctx['cliente_id'])}'\n"
+        f"  FROM {_app_table(ctx, 'pagamenti_documenti')} WHERE cliente_id = '{_esc_sql(ctx['cliente_id'])}'\n"
         f") pag ON pag.pag_key = d.bk AND pag.pag_fonte = '{_esc_sql(tipo)}'\n"
         f"WHERE {_confermato_sql(ctx, 'coalesce(rv.bk, rv.file_path) = coalesce(d.bk, d.file_path)')}\n"
         f"{_storico_filtro(ctx, _STORICO_DATE[tipo])}\n"
@@ -735,6 +742,9 @@ _API_CACHE_TTL = 60
 
 
 def _api_cache_get(key: str) -> dict[str, Any] | None:
+    # Clienti demo: le cache dati non attraversano mai i confini di sessione.
+    if key.split(":", 1)[0] in _MOCK_CLIENTE_IDS:
+        return None
     cache = _bollette_cache.get(key)
     if (
         cache is not None
@@ -746,6 +756,8 @@ def _api_cache_get(key: str) -> dict[str, Any] | None:
 
 
 def _api_cache_put(key: str, data: dict[str, Any]) -> None:
+    if key.split(":", 1)[0] in _MOCK_CLIENTE_IDS:
+        return
     _cache_put(_bollette_cache, key, {"ts": time.time(), "data": data})
 
 
@@ -861,7 +873,11 @@ def _client_ip(request: Request) -> str:
 # sospeso o abbonamento scaduto → 403 esplicito, mai fail-open.
 CONFIG_SCHEMA = os.environ.get("BOLLETTE_CONFIG_SCHEMA", "workspace.config")
 STAGING_SCHEMA = os.environ.get("BOLLETTE_STAGING_SCHEMA", "workspace.staging")
-_REVISIONI_TABLE = f"{STAGING_SCHEMA}.revisioni_documenti"
+# STAGING_SCHEMA è lo schema CENTRALE legacy: vi resta audit_log (audit di
+# piattaforma, senza dati del cliente) e, finché la migrazione pigra per
+# catalog non le svuota, le vecchie righe delle tabelle app. Le tabelle dati
+# del cliente (revisioni, pagamenti, anomalie, budget, obiettivi) vivono
+# ora in {uc_catalog}.staging: _app_table()/_ensure_app_tables() più avanti.
 _cliente_cache: dict[str, dict[str, Any]] = {}  # cliente_id -> {ts, ctx}
 _identity_cache: dict[str, dict[str, Any]] = {}  # utente -> {ts, row}
 _IDENTITY_CACHE_TTL = 60
@@ -870,6 +886,142 @@ _IDENTITY_CACHE_TTL = 60
 def _esc_sql(value: Any) -> str:
     """Apici raddoppiati per l'interpolazione sicura dei valori nei SQL."""
     return str(value).replace("'", "''")
+
+
+# --- Tabelle app del cliente: {uc_catalog}.staging.<nome> ---
+# Separazione fisica per catalog: le tabelle dei dati utente che prima
+# stavano in workspace.staging (una sola tabella condivisa, isolamento
+# logico via cliente_id) vivono ora nello schema staging del catalog Unity
+# del cliente — lo stesso perimetro dei suoi documenti raw/cur. Per il
+# cliente con uc_catalog = workspace il percorso non cambia; per gli altri
+# la migrazione è pigra (_ensure_app_tables, dal primo uso). audit_log resta
+# centrale: è l'audit della piattaforma (eventi/utenti), letto intero dalla
+# console admin, non un dato del cliente.
+_APP_TABLE_DDL: dict[str, str] = {
+    "revisioni_documenti": (
+        "file_path STRING, fonte STRING, confermato_da STRING, "
+        "confermato_at TIMESTAMP, bk STRING, cliente_id STRING, stato STRING"
+    ),
+    "pagamenti_documenti": (
+        "cliente_id STRING, bk STRING, fonte STRING, stato STRING, "
+        "data_pagamento DATE, importo_pagato DECIMAL(10,2), note STRING, "
+        "modificato_da STRING, modificato_at TIMESTAMP"
+    ),
+    "anomalie_verificate": (
+        "cliente_id STRING, bk STRING, fonte STRING, tipo_anomalia STRING, "
+        "verificata_da STRING, verificata_at TIMESTAMP"
+    ),
+    "budget_mensile": (
+        "cliente_id STRING, anno INT, mese INT, budget_eur DECIMAL(10,2), "
+        "modificato_da STRING, modificato_at TIMESTAMP, fonte STRING"
+    ),
+    "obiettivi_risparmio": (
+        "id STRING, cliente_id STRING, nome STRING, importo_target_eur DOUBLE, "
+        "data_inizio DATE, data_target DATE, note STRING, creato_da STRING, "
+        "creato_at TIMESTAMP"
+    ),
+    "obiettivi_versamenti": (
+        "id STRING, obiettivo_id STRING, cliente_id STRING, data DATE, "
+        "importo_eur DOUBLE, note STRING, tipo STRING, "
+        "creato_da STRING, creato_at TIMESTAMP"
+    ),
+}
+# Colonne per la copia di migrazione dal centrale (esplicite: niente
+# colonne abbandonate come risparmiato_manuale_eur di obiettivi_risparmio).
+_APP_TABLE_COLUMNS: dict[str, str] = {
+    "revisioni_documenti": "file_path, fonte, confermato_da, confermato_at, bk, cliente_id, stato",
+    "pagamenti_documenti": "cliente_id, bk, fonte, stato, data_pagamento, importo_pagato, note, modificato_da, modificato_at",
+    "anomalie_verificate": "cliente_id, bk, fonte, tipo_anomalia, verificata_da, verificata_at",
+    "budget_mensile": "cliente_id, anno, mese, budget_eur, modificato_da, modificato_at, fonte",
+    "obiettivi_risparmio": "id, cliente_id, nome, importo_target_eur, data_inizio, data_target, note, creato_da, creato_at",
+    "obiettivi_versamenti": "id, obiettivo_id, cliente_id, data, importo_eur, note, tipo, creato_da, creato_at",
+}
+
+
+def _app_table(ctx: dict[str, Any], nome: str) -> str:
+    """FQN della tabella app del cliente: {uc_catalog}.staging.<nome>."""
+    return f"{ctx['catalog']}.staging.{nome}"
+
+
+# Creazione/migrazione una volta per processo e cliente. Assunzione: app a
+# istanza singola (come il rate limiter in memoria) — con più repliche la
+# copia potrebbe duplicarsi; il lock protegge i thread del processo.
+_app_tables_lock = threading.Lock()
+_app_tables_done: set[str] = set()
+
+
+def _ensure_app_tables(ctx: dict[str, Any]) -> None:
+    """Crea lo schema staging del catalog del cliente con le sue tabelle e
+    migra una volta le righe legacy dal centrale (CORE: errore = 500).
+
+    CREATE TABLE IF NOT EXISTS: no-op dove esiste già tutto. La migrazione
+    copia le righe del cliente da STAGING_SCHEMA al nuovo schema (idempotente:
+    riparte solo se il nuovo è vuoto e il centrale ha righe) e le rimuove
+    dal centrale. Con DATA_BACKEND=local (DuckDB read-only sulle viste
+    parquet) non c'è niente da creare.
+    """
+    cliente_id = ctx["cliente_id"]
+    if cliente_id in _app_tables_done:
+        return
+    if cliente_id in _MOCK_CLIENTE_IDS:
+        # Cliente demo: dati e tabelle app vivono nella sessione DuckDB
+        # in-memory (services.demo_session), mai creati nel catalog centrale.
+        _app_tables_done.add(cliente_id)
+        return
+    if os.environ.get("DATA_BACKEND", "databricks").strip().lower() == "local":
+        _app_tables_done.add(cliente_id)
+        return
+    nuovo = f"{_esc_sql(ctx['catalog'])}.staging"
+    centrale = STAGING_SCHEMA
+    cliente = _esc_sql(cliente_id)
+    with _app_tables_lock:
+        if cliente_id in _app_tables_done:
+            return
+        # Schema: lo si crea solo se manca (DESCRIBE è un no-op innocuo su
+        # uno schema esistente; CREATE su schema esistente fallirebbe solo
+        # per permessi, e quel caso va lasciato emergere).
+        try:
+            run_query(f"DESCRIBE SCHEMA {nuovo}")
+        except Exception:
+            try:
+                run_query(f"CREATE SCHEMA {nuovo}")
+            except Exception as exc:
+                msg = str(exc).lower()
+                if "already exist" not in msg:
+                    raise _internal_error(f"Errore creazione schema {nuovo}", exc)
+        for nome, colonne_ddl in _APP_TABLE_DDL.items():
+            try:
+                run_query(f"CREATE TABLE IF NOT EXISTS {nuovo}.{nome} ({colonne_ddl})")
+            except Exception as exc:
+                raise _internal_error(f"Errore creazione tabella {nuovo}.{nome}", exc)
+        if nuovo != centrale:
+            # Migrazione lazy dal centrale (solo clienti con un catalog
+            # proprio diverso da quello centrale): copia + pulizia legacy.
+            for nome, colonne in _APP_TABLE_COLUMNS.items():
+                try:
+                    gia = run_query(f"SELECT 1 AS ok FROM {nuovo}.{nome} LIMIT 1")
+                except Exception as exc:
+                    raise _internal_error(f"Errore verifica {nuovo}.{nome}", exc)
+                if not gia:
+                    try:
+                        run_query(
+                            f"INSERT INTO {nuovo}.{nome} ({colonne}) "
+                            f"SELECT {colonne} FROM {centrale}.{nome} "
+                            f"WHERE cliente_id = '{cliente}'"
+                        )
+                    except Exception as exc:
+                        msg = str(exc).lower()
+                        if not any(s in msg for s in ("not exist", "not found", "does not", "no such")):
+                            raise _internal_error(f"Errore migrazione {nuovo}.{nome}", exc)
+                # Pulizia legacy best-effort: righe già copiate o tabella
+                # centrale assente — un fallimento non blocca il cliente.
+                try:
+                    run_query(f"DELETE FROM {centrale}.{nome} WHERE cliente_id = '{cliente}'")
+                except Exception as exc:
+                    msg = str(exc).lower()
+                    if not any(s in msg for s in ("not exist", "not found", "does not", "no such")):
+                        logger.warning("Pulizia legacy %s.%s saltata", centrale, nome, exc_info=True)
+        _app_tables_done.add(cliente_id)
 
 
 # --- Audit trail (append-only, best-effort) ---
@@ -1050,6 +1202,11 @@ def _ctx_cliente(request: Request, refresh: bool = False) -> dict[str, Any]:
             attivi[0]["cliente_id"], attivi[0]["uc_catalog"], attivi[0]["nome"]
         )
         drive_connection = attivi[0].get("drive_connection") or None
+    # Cliente demo: attiva (o ricrea) la sessione DuckDB in-memory per questo
+    # token — prima del check cache, così ogni richiesta refresha il TTL idle
+    # e imposta il redirect di datasource.run_query nel context corrente.
+    if cliente_id in _MOCK_CLIENTE_IDS:
+        _activate_demo_session(request, cliente_id)
     if (
         not refresh
         and cliente_id in _cliente_cache
@@ -1089,6 +1246,9 @@ def _ctx_cliente(request: Request, refresh: bool = False) -> dict[str, Any]:
         "max_fonti": max_fonti,
         "fonti_eccessive": fonti_eccessive,
     }
+    # Separazione per catalog: schema e tabelle app del cliente creati e
+    # migrati (una volta per processo) prima di servire la richiesta.
+    _ensure_app_tables(ctx)
     _cache_put(_cliente_cache, cliente_id, {"ts": now, "ctx": ctx})
     return ctx
 
@@ -1464,7 +1624,8 @@ async def get_refresh_quota(request: Request):
 # NON compare nelle dashboard. Confermato → compare; rigettato → non compare
 # più. La colonna stato di revisioni_documenti vale 'confermato' | 'rigettato'
 # (le righe storiche sono state backfillate a 'confermato').
-# _REVISIONI_TABLE è definita nella sezione multi-cliente (schema staging).
+# La tabella revisioni del cliente è {uc_catalog}.staging.revisioni_documenti
+# (via _app_table(ctx, 'revisioni_documenti'), sezione multi-cliente).
 
 REVISIONE_CONFERMATO = "confermato"
 REVISIONE_RIGETTATO = "rigettato"
@@ -1477,7 +1638,7 @@ def _confermato_sql(ctx: dict[str, Any], match: str) -> str:
     con gli alias del contesto, es. 'rv.file_path = v.file_path').
     """
     return (
-        f"EXISTS (SELECT 1 FROM {_REVISIONI_TABLE} rv "
+        f"EXISTS (SELECT 1 FROM {_app_table(ctx, 'revisioni_documenti')} rv "
         f"WHERE rv.cliente_id = '{_esc_sql(ctx['cliente_id'])}' "
         f"AND rv.stato = '{REVISIONE_CONFERMATO}' AND {match})"
     )
@@ -1535,7 +1696,7 @@ def _revisione_sql(ctx: dict[str, Any]) -> str:
         "CAST(d.data_documento AS STRING) AS data_documento, "
         "CAST(d.scadenza AS STRING) AS scadenza, d.importo_eur\n"
         "FROM (\n  " + inner + "\n) d\n"
-        f"LEFT JOIN {_REVISIONI_TABLE} r ON r.cliente_id = '{_esc_sql(ctx['cliente_id'])}' "
+        f"LEFT JOIN {_app_table(ctx, 'revisioni_documenti')} r ON r.cliente_id = '{_esc_sql(ctx['cliente_id'])}' "
         "AND coalesce(r.bk, r.file_path) = coalesce(d.bk, d.file_path)\n"
         "WHERE r.file_path IS NULL\n"
         f"{_storico_filtro(ctx, 'd.data_documento')}\n"
@@ -1633,7 +1794,7 @@ def conferma_revisione(request: Request, payload: dict[str, Any]):
         # (omissione = [DELTA_NOT_NULL_CONSTRAINT_VIOLATED]). ON con
         # coalesce(bk, file_path): stessa identità di coda e dashboard.
         run_query(
-            f"MERGE INTO {_REVISIONI_TABLE} t\n"
+            f"MERGE INTO {_app_table(ctx, 'revisioni_documenti')} t\n"
             f"USING (\n  {src}\n) v\n"
             f"ON t.cliente_id = '{_esc_sql(ctx['cliente_id'])}' AND coalesce(t.bk, t.file_path) = coalesce(v.bkv, v.fpth)\n"
             f"WHEN MATCHED THEN UPDATE SET t.stato = '{REVISIONE_CONFERMATO}', t.fonte = v.fo, "
@@ -1704,7 +1865,7 @@ def rigetta_revisione(request: Request, payload: dict[str, Any]):
     )
     try:
         run_query(
-            f"MERGE INTO {_REVISIONI_TABLE} t\n"
+            f"MERGE INTO {_app_table(ctx, 'revisioni_documenti')} t\n"
             f"USING (\n  {src}\n) v\n"
             f"ON t.cliente_id = '{_esc_sql(ctx['cliente_id'])}' AND coalesce(t.bk, t.file_path) = coalesce(v.bkv, v.fpth)\n"
             f"WHEN MATCHED THEN UPDATE SET t.stato = '{REVISIONE_RIGETTATO}', t.fonte = v.fo, "
@@ -1759,7 +1920,7 @@ def get_scadenze(request: Request):
         "CAST(d.data_documento AS STRING) AS data_documento, "
         "CAST(d.scadenza AS STRING) AS scadenza, d.importo_eur\n"
         "FROM (\n  " + inner + "\n) d\n"
-        f"LEFT JOIN {_PAGAMENTI_TABLE} pag ON pag.cliente_id = '{_esc_sql(ctx['cliente_id'])}' "
+        f"LEFT JOIN {_app_table(ctx, 'pagamenti_documenti')} pag ON pag.cliente_id = '{_esc_sql(ctx['cliente_id'])}' "
         "AND pag.bk = d.bk AND pag.fonte = d.fonte\n"
         f"WHERE {_confermato_sql(ctx, 'coalesce(rv.bk, rv.file_path) = coalesce(d.bk, d.file_path)')} "
         f"{_storico_filtro(ctx, 'd.data_documento')} "
@@ -1788,7 +1949,6 @@ def get_scadenze(request: Request):
 # non pagata è SCADUTA e resta tra i "da pagare" (già applicato in
 # /api/scadenze). Chiave: cliente_id + fonte +
 # bk (la bk è stabile sui run ETL, come per revisioni e anomalie).
-_PAGAMENTI_TABLE = f"{STAGING_SCHEMA}.pagamenti_documenti"
 _PAGAMENTI_STATI = ("da_pagare", "pagato_dichiarato", "pagato_verificato")
 
 
@@ -1837,7 +1997,7 @@ def set_pagamento(request: Request, payload: dict[str, Any]):
     if stato == "da_pagare":
         try:
             run_query(
-                f"DELETE FROM {_PAGAMENTI_TABLE} "
+                f"DELETE FROM {_app_table(ctx, 'pagamenti_documenti')} "
                 f"WHERE cliente_id = '{cliente}' AND bk = '{bk_s}' AND fonte = '{fonte_s}'"
             )
         except Exception as exc:
@@ -1852,7 +2012,7 @@ def set_pagamento(request: Request, payload: dict[str, Any]):
         return {"bk": bk.strip(), "fonte": fonte, "stato": "da_pagare"}
     try:
         run_query(f"""
-          MERGE INTO {_PAGAMENTI_TABLE} t
+          MERGE INTO {_app_table(ctx, 'pagamenti_documenti')} t
           USING (SELECT '{bk_s}' AS bk, '{fonte_s}' AS fonte) s
           ON t.cliente_id = '{cliente}' AND t.bk = s.bk AND t.fonte = s.fonte
           WHEN MATCHED THEN UPDATE SET t.stato = '{stato_s}',
@@ -1896,7 +2056,7 @@ def conferma_tutti_pagamenti(request: Request, payload: dict[str, Any]):
     fonte_s = _esc_sql(fonte)
     try:
         run_query(f"""
-          MERGE INTO {_PAGAMENTI_TABLE} t
+          MERGE INTO {_app_table(ctx, 'pagamenti_documenti')} t
           USING (
             SELECT d.bk, d.importo_eur
             FROM (\n  {inner}\n) d
@@ -1913,7 +2073,7 @@ def conferma_tutti_pagamenti(request: Request, payload: dict[str, Any]):
                     '{_esc_sql(user)}', current_timestamp())
         """)
         n = run_query(
-            f"SELECT count(*) AS n FROM {_PAGAMENTI_TABLE} "
+            f"SELECT count(*) AS n FROM {_app_table(ctx, 'pagamenti_documenti')} "
             f"WHERE cliente_id = '{cliente}' AND fonte = '{fonte_s}'"
         )
         confermati = int(n[0]["n"]) if n else 0
@@ -1936,7 +2096,6 @@ def conferma_tutti_pagamenti(request: Request, payload: dict[str, Any]):
 # spesa del proprio mese per residuo, utilizzo e stato.
 # ACI/Acqua/Assicurazioni/condominio/TARI usano invece un budget ANNUALE,
 # codificato con mese = 0: una sola riga per cliente+fonte+anno.
-_BUDGET_TABLE = f"{STAGING_SCHEMA}.budget_mensile"
 _BUDGET_ANNUALI = {"tari", "condominio", "aci", "acqua", "assicurazioni"}
 
 
@@ -1960,7 +2119,7 @@ def get_budget(request: Request):
         righe = run_query(
             f"SELECT coalesce(fonte, 'totale') AS fonte, anno, mese, budget_eur, modificato_da, "
             f"CAST(modificato_at AS STRING) AS modificato_at\n"
-            f"FROM {_BUDGET_TABLE} WHERE {where}\n"
+            f"FROM {_app_table(ctx, 'budget_mensile')} WHERE {where}\n"
             f"ORDER BY fonte, anno, mese"
         )
     except Exception as exc:
@@ -2017,7 +2176,7 @@ def set_budget(request: Request, payload: dict[str, Any]):
     if budget is None or budget == "":
         try:
             run_query(
-                f"DELETE FROM {_BUDGET_TABLE} "
+                f"DELETE FROM {_app_table(ctx, 'budget_mensile')} "
                 f"WHERE cliente_id = '{cliente}' AND coalesce(fonte, 'totale') = '{fonte_s}' "
                 f"AND anno = {anno_i} AND mese = {mese_i}"
             )
@@ -2038,7 +2197,7 @@ def set_budget(request: Request, payload: dict[str, Any]):
         raise HTTPException(status_code=400, detail="budget_eur deve essere tra 0 e 1.000.000")
     try:
         run_query(f"""
-          MERGE INTO {_BUDGET_TABLE} t
+          MERGE INTO {_app_table(ctx, 'budget_mensile')} t
           USING (SELECT {anno_i} AS anno, {mese_i} AS mese, '{fonte_s}' AS fonte) s
           ON t.cliente_id = '{cliente}' AND coalesce(t.fonte, 'totale') = s.fonte
             AND t.anno = s.anno AND t.mese = s.mese
@@ -2065,7 +2224,6 @@ def set_budget(request: Request, payload: dict[str, Any]):
 # dell'utente "questa anomalia è stata verificata, non mostrarla più".
 # Chiave: cliente_id + fonte + bk + tipo_anomalia. La decisione sopravvive ai
 # run ETL perché la bk è la business key del documento.
-_ANOMALIE_TABLE = f"{STAGING_SCHEMA}.anomalie_verificate"
 
 
 @app.get("/api/anomalie")
@@ -2081,7 +2239,7 @@ def get_anomalie(request: Request):
         righe = run_query(
             f"SELECT bk, fonte, tipo_anomalia, verificata_da, "
             f"CAST(verificata_at AS STRING) AS verificata_at "
-            f"FROM {_ANOMALIE_TABLE} WHERE cliente_id = '{_esc_sql(ctx['cliente_id'])}' "
+            f"FROM {_app_table(ctx, 'anomalie_verificate')} WHERE cliente_id = '{_esc_sql(ctx['cliente_id'])}' "
             f"ORDER BY verificata_at DESC"
         )
     except Exception as exc:
@@ -2116,7 +2274,7 @@ def set_anomalia(request: Request, payload: dict[str, Any]):
     if verificata is False:
         try:
             run_query(
-                f"DELETE FROM {_ANOMALIE_TABLE} "
+                f"DELETE FROM {_app_table(ctx, 'anomalie_verificate')} "
                 f"WHERE cliente_id = '{cliente}' AND bk = '{bk_s}' "
                 f"AND fonte = '{fonte_s}' AND tipo_anomalia = '{tipo_s}'"
             )
@@ -2132,7 +2290,7 @@ def set_anomalia(request: Request, payload: dict[str, Any]):
         return {"bk": bk.strip(), "fonte": fonte, "tipo": tipo.strip(), "verificata": False}
     try:
         run_query(f"""
-          MERGE INTO {_ANOMALIE_TABLE} t
+          MERGE INTO {_app_table(ctx, 'anomalie_verificate')} t
           USING (SELECT '{bk_s}' AS bk, '{fonte_s}' AS fonte, '{tipo_s}' AS tipo_anomalia) s
           ON t.cliente_id = '{cliente}' AND t.bk = s.bk
             AND t.fonte = s.fonte AND t.tipo_anomalia = s.tipo_anomalia
@@ -2234,42 +2392,37 @@ _MOCK_CLIENTE_IDS = {
 }
 
 
-def _reset_profilo_mock(identita: str, motivo: str) -> None:
-    """Azzera le decisioni del cliente demo collegato all'identità data.
+def _activate_demo_session(request: Request, cliente_id: str) -> None:
+    """Sessione demo: una copia DuckDB in-memory per token di sessione.
 
-    No-op silenzioso per identità sconosciute o clienti non mock; un errore
-    del database non blocca mai login/logout (si logga e si riprova al
-    prossimo giro). Invalida anche ogni cache del cliente (breve e dati),
-    così il frontend vede subito lo stato resettato.
+    Chiave = jti del cookie app_session (una sessione per browser/login);
+    fallback per-identità se il cookie non è valido. Un fallimento non
+    blocca mai la richiesta: si logga e la sessione si ricrea alla prossima.
+    """
+    token = request.cookies.get(_SESSION_COOKIE) or ""
+    payload = _session_payload(token) if token else None
+    key = (payload or {}).get("j") or f"user:{_request_user(request)}"
+    try:
+        demo_session.activate(key, cliente_id)
+    except Exception:
+        logger.warning("Sessione demo non attivata per '%s'", key, exc_info=True)
+
+
+def _reset_profilo_mock(identita: str, motivo: str) -> None:
+    """Reset profilo demo: drop delle sessioni in-memory del processo.
+
+    Con il flusso in-sessione le decisioni del cliente demo non toccano più
+    il DB centrale: revisioni/pagamenti/anomalie/obiettivi/budget vivono
+    nella sessione DuckDB per token (services.demo_session), seminata da
+    zero a ogni attivazione. Login e logout droppano le sessioni e la
+    cache dati demo è già bypassata in lettura, così la prossima richiesta
+    riparte dal seed pulito.
     """
     try:
-        righe = run_query(
-            f"SELECT cliente_id FROM {CONFIG_SCHEMA}.clienti_utenti "
-            f"WHERE LOWER(identita) = '{_esc_sql(identita).lower()}' LIMIT 1"
-        )
+        demo_session.drop_all()
+        logger.info("Sessioni demo droppate (%s, motivo: %s)", identita, motivo)
     except Exception:
-        logger.warning(
-            "Reset profilo mock: cliente di '%s' non risolto", identita, exc_info=True
-        )
-        return
-    cliente_id = (righe[0] or {}).get("cliente_id") if righe else None
-    if not cliente_id or cliente_id not in _MOCK_CLIENTE_IDS:
-        return
-    for tabella in (_REVISIONI_TABLE, _PAGAMENTI_TABLE, _ANOMALIE_TABLE):
-        try:
-            run_query(f"DELETE FROM {tabella} WHERE cliente_id = '{_esc_sql(cliente_id)}'")
-        except Exception:
-            logger.warning("Reset profilo mock: %s fallito", tabella, exc_info=True)
-    # Cache API (60s: revisione/scadenze/anomalie/...) e cache dati (5 min:
-    # bollette/overview) vivono entrambe in _bollette_cache, prefissate per
-    # cliente; la ctx del cliente (config/fonti/piano) è in _cliente_cache.
-    for k in [k for k in _bollette_cache if k.startswith(f"{cliente_id}:")]:
-        _bollette_cache.pop(k, None)
-    _cliente_cache.pop(cliente_id, None)
-    logger.info(
-        "Profilo mock '%s' resettato (%s): revisioni/pagamenti/anomalie azzerati",
-        cliente_id, motivo,
-    )
+        logger.warning("Drop sessioni demo fallito", exc_info=True)
 
 
 @app.post("/api/login")
@@ -3265,7 +3418,6 @@ _previsioni_mod.bind(
     confermato_sql=_confermato_sql,
     storico_filtro=_storico_filtro,
     documenti_sql=_documenti_sql,
-    pagamenti_table=_PAGAMENTI_TABLE,
     esc_sql=_esc_sql,
     api_cache_get=_api_cache_get,
     api_cache_put=_api_cache_put,
@@ -3279,7 +3431,6 @@ _budget_consumo_mod.bind(
     ctx_cliente=_ctx_cliente,
     confermato_sql=_confermato_sql,
     storico_filtro=_storico_filtro,
-    budget_table=_BUDGET_TABLE,
     budget_annuali=_BUDGET_ANNUALI,
     esc_sql=_esc_sql,
     api_cache_get=_api_cache_get,
@@ -3297,7 +3448,6 @@ _obiettivi_mod.bind(
     api_cache_get=_api_cache_get,
     api_cache_put=_api_cache_put,
     bollette_cache=_bollette_cache,
-    staging_schema=STAGING_SCHEMA,
 )
 
 

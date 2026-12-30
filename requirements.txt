@@ -16,3 +16,7 @@ redis>=5.0.0
 # 0.162 installa (>=1.44): senza questo pin pip segnala il conflitto con
 # l'SDK 1.42.1 preinstallata dall'immagine (richiede api==1.42.1)
 opentelemetry-sdk>=1.46.2
+# Sessioni demo in-memory (backend/services/demo_session.py): il redirect
+# delle query demo esegue mutazioni MERGE/INSERT/UPDATE su DuckDB, quindi
+# serve il supporto MERGE INTO (>= 1.4; verificato con duckdb 2.0.1)
+duckdb>=1.4

@@ -6,7 +6,7 @@
 // i formattatori e le chiavi di granularità (granKey/granLabel) in
 // ../lib/format.
 
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
+import { Fragment, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { Bar, Doughnut, Line } from '../charts'
 import type { ChartData, ChartOptions } from '../charts'
@@ -333,8 +333,16 @@ interface BudgetConsumoResponse {
   totale: BudgetConsumoTotale
   righe: BudgetConsumoRiga[]
 }
-// Obiettivi di risparmio (backend routers/obiettivi.py): il progresso è il
-// netto cumulato (entrate − uscite) dalla data_inizio, calcolato dal server.
+// Obiettivi di risparmio (backend routers/obiettivi.py): il Risparmiato è
+// SEMPRE manuale — somma dei versamenti inseriti dall'utente (nessun
+// calcolo dai movimenti del conto).
+interface ObiettivoVersamento {
+  id: string
+  data: string
+  importo_eur: number
+  note?: string | null
+  tipo: string
+}
 interface Obiettivo {
   id: string
   nome: string
@@ -343,7 +351,9 @@ interface Obiettivo {
   data_target: string
   note?: string | null
   risparmiato_eur: number
-  n_movimenti: number
+  n_versamenti: number
+  ultimo_versamento?: string | null
+  versamenti: ObiettivoVersamento[]
   pct: number | null
   stato: string
 }
@@ -465,11 +475,22 @@ export default function OverviewDashboard({
   const [obiettiviBusy, setObiettiviBusy] = useState(false)
   // Modifica di una riga esistente (✎): null = form in creazione. Il ✎ riempie
   // il form con i valori dell'obiettivo e il bottone diventa Salva; Dal (data
-  // inizio) e Note si editano solo in modifica perché il Risparmiato conta il
-  // netto cumulato dalla data_inizio.
+  // inizio), Note e Risparmiato (totale) si editano solo in modifica.
   const [obiettivoEditId, setObiettivoEditId] = useState<string | null>(null)
   const [obiettivoInizio, setObiettivoInizio] = useState('')
   const [obiettivoNote, setObiettivoNote] = useState('')
+  // Totale Risparmiato in modifica: vuoto = lascia invariato, numero = totale
+  // voluto (il backend scrive la rettifica sul registro dei versamenti).
+  const [obiettivoRisparsiato, setObiettivoRisparsiato] = useState('')
+  // Importo iniziale alla creazione (opzionale): primo versamento.
+  const [obiettivoIniziale, setObiettivoIniziale] = useState('')
+  // Versamenti per obiettivo (▸/▾ espande la riga): form di aggiunta con
+  // data, importo e nota — il Risparmiato lo decide l'utente.
+  const [obiettivoAperto, setObiettivoAperto] = useState<string | null>(null)
+  const [versamentoData, setVersamentoData] = useState(() => new Date().toISOString().slice(0, 10))
+  const [versamentoImporto, setVersamentoImporto] = useState('')
+  const [versamentoNote, setVersamentoNote] = useState('')
+  const [versamentoBusy, setVersamentoBusy] = useState(false)
   // Notifica toast delle azioni sugli obiettivi (creazione/eliminazione):
   // non è più testo inline nella card, fluttua in basso a destra e scompare
   // da sola dopo 4 secondi; la variante errore è rossa.
@@ -518,14 +539,21 @@ export default function OverviewDashboard({
     setObiettiviBusy(true)
     setObiettiviMsg(null)
     try {
+      const iniziale = num(obiettivoIniziale)
       await apiFetch('/api/obiettivi', {
         method: 'POST',
-        body: { nome, importo_target_eur: target, data_target: obiettivoData },
+        body: {
+          nome,
+          importo_target_eur: target,
+          data_target: obiettivoData,
+          risparmiato_iniziale_eur: iniziale > 0 ? iniziale : undefined,
+        },
       })
       void queryClient.invalidateQueries({ queryKey: ['obiettivi'] })
       setObiettivoNome('')
       setObiettivoImporto('')
       setObiettivoData('')
+      setObiettivoIniziale('')
       notificaObiettivi('obiettivo creato')
     } catch (e) {
       notificaObiettivi(
@@ -561,6 +589,7 @@ export default function OverviewDashboard({
     setObiettivoData(o.data_target)
     setObiettivoInizio(o.data_inizio)
     setObiettivoNote(o.note ?? '')
+    setObiettivoRisparsiato(String(o.risparmiato_eur))
     setObiettiviMsg(null)
   }
   // Annulla la modifica: form vuoto e bottone torna ad Aggiungi.
@@ -571,6 +600,7 @@ export default function OverviewDashboard({
     setObiettivoData('')
     setObiettivoInizio('')
     setObiettivoNote('')
+    setObiettivoRisparsiato('')
   }
   // PUT di salvataggio: i campi assenti restano invariati lato backend; la
   // query ['obiettivi'] si invalida e la tabella si ricarica da sola.
@@ -594,6 +624,9 @@ export default function OverviewDashboard({
           data_inizio: obiettivoInizio || undefined,
           data_target: obiettivoData,
           note: obiettivoNote.trim(),
+          // Totale Risparmiato voluto: vuoto = invariato, numero = totale
+          // (il backend scrive una rettifica nel registro dei versamenti).
+          risparmiato_eur: obiettivoRisparsiato.trim() === '' ? undefined : num(obiettivoRisparsiato),
         },
       })
       void queryClient.invalidateQueries({ queryKey: ['obiettivi'] })
@@ -606,6 +639,54 @@ export default function OverviewDashboard({
       )
     } finally {
       setObiettiviBusy(false)
+    }
+  }
+  // Aggiunta di un versamento (transazione di risparmio) all'obiettivo aperto:
+  // il Risparmiato è la somma dei versamenti, niente calcoli automatici.
+  const aggiungiVersamento = async (obiettivoId: string) => {
+    const imp = num(versamentoImporto)
+    if (!imp) {
+      notificaObiettivi("l'importo del versamento non può essere 0", 'err')
+      return
+    }
+    setVersamentoBusy(true)
+    setObiettiviMsg(null)
+    try {
+      await apiFetch('/api/obiettivi/versamenti', {
+        method: 'POST',
+        body: {
+          obiettivo_id: obiettivoId,
+          data: versamentoData,
+          importo_eur: imp,
+          note: versamentoNote.trim(),
+        },
+      })
+      void queryClient.invalidateQueries({ queryKey: ['obiettivi'] })
+      setVersamentoImporto('')
+      setVersamentoNote('')
+      notificaObiettivi('versamento aggiunto')
+    } catch (e) {
+      notificaObiettivi(
+        e instanceof Error ? e.message : 'errore aggiunta versamento',
+        'err'
+      )
+    } finally {
+      setVersamentoBusy(false)
+    }
+  }
+  const eliminaVersamento = async (id: string) => {
+    setVersamentoBusy(true)
+    setObiettiviMsg(null)
+    try {
+      await apiFetch(`/api/obiettivi/versamenti?id=${encodeURIComponent(id)}`, { method: 'DELETE' })
+      void queryClient.invalidateQueries({ queryKey: ['obiettivi'] })
+    } catch (e) {
+      notificaObiettivi(
+        e instanceof Error ? e.message : 'errore eliminazione versamento',
+        'err'
+      )
+    } finally {
+      setVersamentoBusy(false)
     }
   }
 
@@ -819,7 +900,9 @@ export default function OverviewDashboard({
 
   // Obiettivi di risparmio: barra di progresso con percentuale (colore per
   // stato), stato in pill, azioni di modifica (✎, riempie il form sopra) e
-  // eliminazione per riga; la riga in modifica è evidenziata.
+  // eliminazione per riga; la riga in modifica è evidenziata. Il ▸ espande i
+  // versamenti (transazioni di risparmio) con form di aggiunta ed eliminazione
+  // per voce: il Risparmiato è sempre la somma dei versamenti.
   const renderObiettivi = () => {
     const odati = obiettiviDati
     if (!odati || !odati.righe.length) return null
@@ -832,6 +915,7 @@ export default function OverviewDashboard({
         <table className="bollette-table">
           <thead>
             <tr>
+              <th></th>
               <th>Obiettivo</th>
               <th className="right">Target</th>
               <th className="right">Risparmiato</th>
@@ -843,51 +927,168 @@ export default function OverviewDashboard({
           </thead>
           <tbody>
             {odati.righe.map((o) => (
-              <tr
-                key={o.id}
-                style={obiettivoEditId === o.id ? { background: '#eef2ff' } : undefined}
-              >
-                <td className="wrap">{o.nome}</td>
-                <td className="right">{eur(o.importo_target_eur)}</td>
-                <td className="right">{eur(o.risparmiato_eur)}</td>
-                <td className="obiettivo-progresso">
-                  <span className="hint nw">{o.pct !== null ? `${decFmt(o.pct, 1)}%` : 'n.d.'}</span>
-                  <div className="barra-obiettivo">
-                    <div
-                      style={{
-                        width: `${Math.min(100, Math.max(0, o.pct ?? 0))}%`,
-                        background: coloreBarra(o.stato),
-                      }}
-                    />
-                  </div>
-                </td>
-                <td className="nw">{dateFmt(o.data_target)}</td>
-                <td>
-                  <span className={`admin-pill ${pill(o.stato)}`}>{STATO_LABEL[o.stato] ?? o.stato}</span>
-                </td>
-                <td>
-                  <button
-                    type="button"
-                    className="filter-reset confronto-periodo-del"
-                    disabled={obiettiviBusy || obiettivoEditId === o.id}
-                    onClick={() => iniziaModifica(o)}
-                    aria-label={`Modifica obiettivo ${o.nome}`}
-                    title="Modifica obiettivo (nome, target, date, note)"
-                  >
-                    ✎
-                  </button>{' '}
-                  <button
-                    type="button"
-                    className="filter-reset confronto-periodo-del"
-                    disabled={obiettiviBusy}
-                    onClick={() => void eliminaObiettivo(o.id)}
-                    aria-label={`Elimina obiettivo ${o.nome}`}
-                    title="Elimina obiettivo"
-                  >
-                    ✕
-                  </button>
-                </td>
-              </tr>
+              <Fragment key={o.id}>
+                <tr
+                  style={obiettivoEditId === o.id ? { background: '#eef2ff' } : undefined}
+                >
+                  <td>
+                    <button
+                      type="button"
+                      className="filter-reset confronto-periodo-del"
+                      onClick={() => setObiettivoAperto(obiettivoAperto === o.id ? null : o.id)}
+                      aria-label={`Versamenti di ${o.nome}`}
+                      aria-expanded={obiettivoAperto === o.id}
+                      title="Mostra/nascondi i versamenti dell'obiettivo"
+                    >
+                      {obiettivoAperto === o.id ? '▾' : '▸'}
+                    </button>
+                  </td>
+                  <td className="wrap">{o.nome}</td>
+                  <td className="right">{eur(o.importo_target_eur)}</td>
+                  <td className="right">
+                    <span
+                      className="nw"
+                      title={`Somma dei versamenti inseriti (${o.n_versamenti} voci): nessun calcolo automatico`}
+                    >
+                      {eur(o.risparmiato_eur)} <span className="hint">({o.n_versamenti})</span>
+                    </span>
+                  </td>
+                  <td className="obiettivo-progresso">
+                    <span className="hint nw">{o.pct !== null ? `${decFmt(o.pct, 1)}%` : 'n.d.'}</span>
+                    <div className="barra-obiettivo">
+                      <div
+                        style={{
+                          width: `${Math.min(100, Math.max(0, o.pct ?? 0))}%`,
+                          background: coloreBarra(o.stato),
+                        }}
+                      />
+                    </div>
+                  </td>
+                  <td className="nw">{dateFmt(o.data_target)}</td>
+                  <td>
+                    <span className={`admin-pill ${pill(o.stato)}`}>{STATO_LABEL[o.stato] ?? o.stato}</span>
+                  </td>
+                  <td>
+                    <button
+                      type="button"
+                      className="filter-reset confronto-periodo-del"
+                      disabled={obiettiviBusy || obiettivoEditId === o.id}
+                      onClick={() => iniziaModifica(o)}
+                      aria-label={`Modifica obiettivo ${o.nome}`}
+                      title="Modifica obiettivo (nome, target, date, note, risparmiato totale)"
+                    >
+                      ✎
+                    </button>{' '}
+                    <button
+                      type="button"
+                      className="filter-reset confronto-periodo-del"
+                      disabled={obiettiviBusy}
+                      onClick={() => void eliminaObiettivo(o.id)}
+                      aria-label={`Elimina obiettivo ${o.nome}`}
+                      title="Elimina obiettivo"
+                    >
+                      ✕
+                    </button>
+                  </td>
+                </tr>
+                {obiettivoAperto === o.id && (
+                  <tr className="detail-row">
+                    <td colSpan={8}>
+                      <div className="detail">
+                        <div className="obiettivi-form">
+                          <label className="obiettivi-field obiettivi-field-data">
+                            <span>Data</span>
+                            <input
+                              type="date"
+                              value={versamentoData}
+                              onChange={(e) => setVersamentoData(e.target.value)}
+                            />
+                          </label>
+                          <label className="obiettivi-field obiettivi-field-importo">
+                            <span>Importo €</span>
+                            <input
+                              type="number"
+                              step="0.01"
+                              value={versamentoImporto}
+                              onChange={(e) => setVersamentoImporto(e.target.value)}
+                              placeholder="es. 200 (negativo = prelievo)"
+                              title="Versamento di risparmio: si somma al Risparmiato; un valore negativo è un prelievo"
+                            />
+                          </label>
+                          <label className="obiettivi-field obiettivi-field-nome">
+                            <span>Nota</span>
+                            <input
+                              type="text"
+                              value={versamentoNote}
+                              onChange={(e) => setVersamentoNote(e.target.value)}
+                              placeholder="opzionale"
+                            />
+                          </label>
+                          <button
+                            type="button"
+                            className="etl-btn"
+                            disabled={versamentoBusy || !versamentoImporto.trim()}
+                            onClick={() => void aggiungiVersamento(o.id)}
+                          >
+                            {versamentoBusy ? '…' : '+ Versamento'}
+                          </button>
+                        </div>
+                        <div className="table-wrapper">
+                          <table className="bollette-table">
+                            <thead>
+                              <tr>
+                                <th>Data</th>
+                                <th className="right">Importo</th>
+                                <th>Nota</th>
+                                <th></th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {o.versamenti.map((v) => (
+                                <tr key={v.id}>
+                                  <td className="nw">{dateFmt(v.data)}</td>
+                                  <td className="right">{eur(v.importo_eur)}</td>
+                                  <td className="wrap">
+                                    {v.tipo === 'rettifica' && (
+                                      <span className="hint" title="Voce creata impostando il totale Risparmiato con ✎">rettifica</span>
+                                    )}{' '}
+                                    {v.tipo === 'iniziale' && (
+                                      <span className="hint" title="Importo iniziale dichiarato alla creazione dell'obiettivo">iniziale</span>
+                                    )}{' '}
+                                    {v.note ?? ''}
+                                  </td>
+                                  <td>
+                                    <button
+                                      type="button"
+                                      className="filter-reset confronto-periodo-del"
+                                      disabled={versamentoBusy}
+                                      onClick={() => void eliminaVersamento(v.id)}
+                                      aria-label="Elimina versamento"
+                                      title="Elimina versamento"
+                                    >
+                                      ✕
+                                    </button>
+                                  </td>
+                                </tr>
+                              ))}
+                              {!o.versamenti.length && (
+                                <tr>
+                                  <td colSpan={4}>nessun versamento: il Risparmiato è 0</td>
+                                </tr>
+                              )}
+                            </tbody>
+                          </table>
+                        </div>
+                        <p className="hint">
+                          Il Risparmiato è la somma dei versamenti: lo inserisci tu, nessun calcolo
+                          automatico. Per portarlo direttamente a un totale usa ✎ → campo Risparmiato
+                          €: viene scritta una rettifica in questo elenco.
+                        </p>
+                      </div>
+                    </td>
+                  </tr>
+                )}
+              </Fragment>
             ))}
           </tbody>
         </table>
@@ -2109,7 +2310,7 @@ export default function OverviewDashboard({
         <div className="confronto-head">
           <h3>
             Obiettivi di risparmio{' '}
-            <span className="hint">il progresso è il netto cumulato (entrate − uscite) dalla data di inizio</span>
+            <span className="hint">il Risparmiato lo inserisci tu: versamenti (▸ per riga) o totale con ✎</span>
           </h3>
         </div>
         <div className="obiettivi-form">
@@ -2141,6 +2342,20 @@ export default function OverviewDashboard({
               onChange={(e) => setObiettivoData(e.target.value)}
             />
           </label>
+          {!obiettivoEditId && (
+            <label className="obiettivi-field obiettivi-field-importo">
+              <span>Risparmiato iniziale €</span>
+              <input
+                type="number"
+                step="0.01"
+                min="0"
+                value={obiettivoIniziale}
+                onChange={(e) => setObiettivoIniziale(e.target.value)}
+                placeholder="opzionale"
+                title="Primo versamento: il Risparmiato parte da qui (sempre manuale)"
+              />
+            </label>
+          )}
           {obiettivoEditId && (
             <>
               <label className="obiettivi-field obiettivi-field-data">
@@ -2149,7 +2364,7 @@ export default function OverviewDashboard({
                   type="date"
                   value={obiettivoInizio}
                   onChange={(e) => setObiettivoInizio(e.target.value)}
-                  title="Data di inizio: il Risparmiato conta il netto cumulato da questa data"
+                  title="Data di inizio dell'obiettivo (solo riferimento: il Risparmiato è manuale)"
                 />
               </label>
               <label className="obiettivi-field obiettivi-field-nome">
@@ -2159,6 +2374,17 @@ export default function OverviewDashboard({
                   value={obiettivoNote}
                   onChange={(e) => setObiettivoNote(e.target.value)}
                   placeholder="opzionali"
+                />
+              </label>
+              <label className="obiettivi-field obiettivi-field-importo">
+                <span>Risparmiato €</span>
+                <input
+                  type="number"
+                  step="0.01"
+                  value={obiettivoRisparsiato}
+                  onChange={(e) => setObiettivoRisparsiato(e.target.value)}
+                  placeholder="totale attuale"
+                  title="Totale Risparmiato voluto: se diverso dall'attuale viene scritta una rettifica nell'elenco dei versamenti; vuoto = lascia invariato"
                 />
               </label>
             </>

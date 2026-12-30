@@ -63,7 +63,21 @@ def run_query(sql: str) -> list[dict[str, Any]]:
     """
     if DATA_BACKEND == "local":
         return _run_local(sql)
+    # Sessione demo (DuckDB in-memory): le query dati del cliente demo
+    # vengono dirottate da services.demo_session prima di toccare Databricks.
+    out = _run_demo_session(sql)
+    if out is not None:
+        return out
     return _run_databricks_retry(sql)
+
+
+def _run_demo_session(sql: str) -> list[dict[str, Any]] | None:
+    """Query di sessione demo; None se la query non è di sessione."""
+    try:
+        from .services import demo_session
+    except ImportError:
+        from services import demo_session
+    return demo_session.try_query(sql)
 
 
 # --- Backend Databricks (SQL warehouse + Unity Catalog, default) ---

@@ -42,7 +42,6 @@ router = APIRouter(prefix="/api/budget/consumo", tags=["budget"])
 _ctx_cliente: Callable | None = None          # (request) -> ctx (fail-closed)
 _confermato_sql: Callable | None = None       # (ctx, condizione) -> gate revisioni
 _storico_filtro: Callable | None = None       # (ctx, colonna) -> finestra storico
-_budget_table: str | None = None              # staging.budget_mensile
 _budget_annuali: set[str] | None = None        # fonti a budget annuale (mese = 0)
 _esc_sql: Callable | None = None              # (s) -> escape literal SQL
 _api_cache_get: Callable | None = None        # (chiave) -> payload | None (TTL 60s)
@@ -54,7 +53,6 @@ def bind(
     ctx_cliente: Callable,
     confermato_sql: Callable,
     storico_filtro: Callable,
-    budget_table: str,
     budget_annuali: set[str],
     esc_sql: Callable,
     api_cache_get: Callable,
@@ -63,12 +61,11 @@ def bind(
 ) -> None:
     """Inietta le dipendenze di main.py. Idempotente: le rotte restituiscono
     RuntimeError finché main.py non ha chiamato bind()."""
-    global _ctx_cliente, _confermato_sql, _storico_filtro, _budget_table
+    global _ctx_cliente, _confermato_sql, _storico_filtro
     global _budget_annuali, _esc_sql, _api_cache_get, _api_cache_put, _bollette_cache
     _ctx_cliente = ctx_cliente
     _confermato_sql = confermato_sql
     _storico_filtro = storico_filtro
-    _budget_table = budget_table
     _budget_annuali = budget_annuali
     _esc_sql = esc_sql
     _api_cache_get = api_cache_get
@@ -168,10 +165,13 @@ def get_consumo(request: Request, anno: int, mese: int):
     if cached is not None:
         return cached
     cliente = _esc_sql(ctx["cliente_id"])
+    # Tabella budget del cliente: schema staging del SUO catalog
+    # ({uc_catalog}.staging, separazione fisica per cliente).
+    b_tbl = f"{ctx['catalog']}.staging.budget_mensile"
     try:
         budget_righe = run_query(
             f"SELECT coalesce(fonte, 'totale') AS fonte, mese, budget_eur\n"
-            f"FROM {_budget_table}\n"
+            f"FROM {b_tbl}\n"
             f"WHERE cliente_id = '{cliente}' AND anno = {anno} "
             f"AND (mese = {mese} OR mese = 0)"
         )
