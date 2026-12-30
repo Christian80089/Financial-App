@@ -21,6 +21,10 @@ FROM node:20-slim AS frontend
 WORKDIR /app
 COPY package*.json tsconfig.json ./
 COPY frontend/ ./frontend/
+# gen-icons.mjs genera le icone PWA in frontend/public/icons/ durante la
+# build (npm run build:frontend lo esegue; la cartella è gitignored e va
+# creata qui, non esiste nel clone).
+COPY scripts/gen-icons.mjs ./scripts/gen-icons.mjs
 # Con il package-lock.json committato dalla CI l'installazione è esatta e
 # riproducibile (npm ci); fallback a npm install solo se il lockfile manca
 # ancora (primissime build dopo il clone).
