@@ -24,3 +24,14 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
     </QueryClientProvider>
   </React.StrictMode>
 )
+
+// Service worker (PWA): registra /sw.js solo nella build di produzione,
+// mai con il dev server di Vite (dove il file non esiste). Il worker non
+// intercetta le chiamate /api/* (vedi frontend/public/sw.js).
+if ('serviceWorker' in navigator && import.meta.env.PROD) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('/sw.js').catch(() => {
+      // registrazione fallita: l'app continua a funzionare normalmente
+    })
+  })
+}

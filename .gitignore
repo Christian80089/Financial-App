@@ -19,6 +19,7 @@ venv/
 # Node e build frontend
 node_modules/
 frontend/dist/
+frontend/public/icons/
 
 # Output di build backend
 backend/static/*

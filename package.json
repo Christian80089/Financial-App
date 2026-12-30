@@ -6,7 +6,7 @@
   "type": "module",
   "scripts": {
     "build": "npm run build:frontend",
-    "build:frontend": "tsc --noEmit && vite build frontend --emptyOutDir",
+    "build:frontend": "node scripts/gen-icons.mjs && tsc --noEmit && vite build frontend --emptyOutDir",
     "dev": "vite frontend",
     "test:kpi": "node scripts/test_kpi.mjs",
     "test:budget": "node scripts/test_budget.mjs",
