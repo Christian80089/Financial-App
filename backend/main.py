@@ -342,6 +342,11 @@ async def optional_basic_auth(request: Request, call_next):
         # autenticazione, così i check non dipendono dalle credenziali.
         if request.url.path in ("/healthz", "/readyz"):
             return await call_next(request)
+        # Asset PWA (manifest, service worker, icone): pubblici, serviti anche
+        # senza sessione — Chrome li richiede per l'installabilità già dalla
+        # pagina di login. Non contengono dati: start_url "/" resta protetta.
+        if request.url.path in ("/manifest.json", "/sw.js") or request.url.path.startswith("/icons/"):
+            return await call_next(request)
         forwarded = (b"x-forwarded-preferred-username", b"x-forwarded-email")
         request.scope["headers"] = [
             (k, v)
@@ -398,6 +403,9 @@ async def optional_basic_auth(request: Request, call_next):
         return await call_next(request)
     # Probe di orchestrazione (Docker HEALTHCHECK): senza autenticazione.
     if request.url.path in ("/healthz", "/readyz"):
+        return await call_next(request)
+    # Asset PWA pubblici (vedi ramo APP_USER_AUTH sopra).
+    if request.url.path in ("/manifest.json", "/sw.js") or request.url.path.startswith("/icons/"):
         return await call_next(request)
     if APP_USERNAME and APP_PASSWORD:
         header = request.headers.get("authorization", "")
