@@ -4,6 +4,7 @@
 // Estratto da App.tsx: caricato on demand (React.lazy), solo per gli admin.
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
 import { PasswordToggleInput } from './ProfiloPanel'
+import { FONTE_LABELS } from '../lib/fontiLabels'
 
 interface UtenteAdmin {
   identita: string
@@ -40,6 +41,38 @@ interface PianoAdmin {
   piano_id: string
   nome?: string | null
   attivo?: boolean | number | null
+}
+
+// Fonti del backend, nello stesso ordine usato dal form di provisioning.
+const FONTI_TUTTE: string[] = [
+  'luce',
+  'gas',
+  'acqua',
+  'tari',
+  'condominio',
+  'aci',
+  'internet',
+  'assicurazioni',
+  'stipendio',
+  'estratti_conto',
+]
+
+// Fornitore configurato per una fonte (config del cliente, lato admin).
+interface FornitoreFonte {
+  nome?: string
+  keywords?: string[]
+  sources?: { type?: string; path?: string }[]
+  instructions?: string
+}
+
+// Riga di GET /api/admin/fonti/config: stato e tabelle di una fonte.
+interface FonteClienteConfig {
+  fonte: string
+  attivo: boolean
+  raw_table?: string | null
+  header_table?: string | null
+  dettaglio_table?: string | null
+  fornitori?: Record<string, FornitoreFonte> | null
 }
 
 // Cambio password isolato per utente: il valore digitato governa direttamente
@@ -128,7 +161,7 @@ export default function AdminUtentiPanel({ onExit }: { onExit: () => void }) {
   const [passwordAperto, setPasswordAperto] = useState<string | null>(null)
   const [rinnovoAl, setRinnovoAl] = useState<Record<string, string>>({})
   const [rinnovoPiano, setRinnovoPiano] = useState<Record<string, string>>({})
-  const [tab, setTab] = useState<'clienti' | 'utenti'>('clienti')
+  const [tab, setTab] = useState<'clienti' | 'utenti' | 'fonti'>('clienti')
   const [clienteRicerca, setClienteRicerca] = useState('')
   const [clienteStatoFiltro, setClienteStatoFiltro] = useState<'tutti' | 'attivi' | 'sospesi'>('tutti')
   const [clientePagina, setClientePagina] = useState(1)
@@ -144,6 +177,25 @@ export default function AdminUtentiPanel({ onExit }: { onExit: () => void }) {
   const [nuovoClienteAl, setNuovoClienteAl] = useState(
     () => new Date(Date.now() + 365 * 86400000).toISOString().slice(0, 10),
   )
+  // Fonti spuntate nel form "Nuovo cliente" (provisioning immediato).
+  const [nuovoClienteFonti, setNuovoClienteFonti] = useState<Set<string>>(new Set())
+  // Tab "Fonti": cliente selezionato, config caricata e form di configurazione.
+  const [fontiClienteId, setFontiClienteId] = useState('')
+  const [fontiConfig, setFontiConfig] = useState<{
+    supportate?: string[]
+    fonti?: FonteClienteConfig[]
+  } | null>(null)
+  const [fontiCaricamento, setFontiCaricamento] = useState(false)
+  // Sequenza dell'ultimo caricamento config: le risposte tardive di un cliente
+  // precedente non devono sovrascrivere la config appena richiesta.
+  const fontiReqSeqRef = useRef(0)
+  const [fonteForm, setFonteForm] = useState('')
+  const [fornitoreNome, setFornitoreNome] = useState('')
+  const [fornitoreKeywords, setFornitoreKeywords] = useState('')
+  const [fornitoreDrive, setFornitoreDrive] = useState('')
+  const [fornitoreIstruzioni, setFornitoreIstruzioni] = useState('')
+  const [fonteAttiva, setFonteAttiva] = useState(true)
+  const pdfBozzaRef = useRef<HTMLInputElement | null>(null)
 
   const clientiFiltrati = useMemo(() => {
     const termine = clienteRicerca.trim().toLowerCase()
@@ -345,6 +397,7 @@ export default function AdminUtentiPanel({ onExit }: { onExit: () => void }) {
           identita: nuovoClienteEmail.trim() || null,
           password: nuovoClienteEmail.trim() ? nuovoClientePwd.trim() || null : null,
           valido_al: nuovoClienteAl,
+          fonti: Array.from(nuovoClienteFonti),
         }),
       })
       const j: {
@@ -354,6 +407,12 @@ export default function AdminUtentiPanel({ onExit }: { onExit: () => void }) {
         generata?: boolean
         password?: string | null
         detail?: string
+        provisioning?: {
+          ok?: boolean
+          grant_etl?: boolean
+          fonti?: string[]
+          tabelle?: string[]
+        }
       } = await r.json().catch(() => ({}))
       if (!r.ok) {
         setErrore(j.detail ?? `errore ${r.status}`)
@@ -362,14 +421,26 @@ export default function AdminUtentiPanel({ onExit }: { onExit: () => void }) {
       if (j.generata && j.password && j.identita) {
         setGenerata({ identita: j.identita, password: j.password })
       }
-      setMsg(
-        `✅ Cliente ${j.cliente_id} creato${j.identita ? ` con account ${j.identita}` : ''}`,
-      )
+      let testo = `✅ Cliente ${j.cliente_id} creato${j.identita ? ` con account ${j.identita}` : ''}`
+      if (j.provisioning) {
+        const nTabelle = (j.provisioning.tabelle ?? []).length
+        const fontiProv = j.provisioning.fonti ?? []
+        testo += ` — infrastruttura creata: catalog, schemi${nTabelle > 0 ? `, ${nTabelle} tabelle` : ''}`
+        if (fontiProv.length > 0) {
+          testo += ` (fonti: ${fontiProv.map((f) => FONTE_LABELS[f] ?? f).join(', ')})`
+        }
+        if (j.provisioning.ok === false) testo += ' · ⚠️ provisioning incompleto'
+        if (j.provisioning.grant_etl === false) {
+          testo += ' · ⚠️ grant ETL non riuscito: verifica i permessi del catalogo'
+        }
+      }
+      setMsg(testo)
       setNuovoClienteNome('')
       setNuovoClienteCatalog('')
       setNuovoClienteDrive('')
       setNuovoClienteEmail('')
       setNuovoClientePwd('')
+      setNuovoClienteFonti(new Set())
       ricarica()
     } catch {
       setErrore('errore di rete')
@@ -497,6 +568,150 @@ export default function AdminUtentiPanel({ onExit }: { onExit: () => void }) {
     }
   }
 
+  // ---- Tab "Fonti": caricamento config e configurazione di una fonte ----
+
+  // Spunta/rimuove una fonte nel form "Nuovo cliente".
+  const toggleNuovaFonte = (fonte: string) => {
+    setNuovoClienteFonti((s) => {
+      const n = new Set(s)
+      if (n.has(fonte)) n.delete(fonte)
+      else n.add(fonte)
+      return n
+    })
+  }
+
+  // GET /api/admin/fonti/config?cliente_id=…: fonti supportate e configurate.
+  // GET idempotente, quindi niente guardia prendi/rilascia: bastano la seq
+  // anti-stale e lo stato di caricamento.
+  const caricaFontiConfig = (cliente_id: string) => {
+    if (!cliente_id) {
+      setFontiConfig(null)
+      setFontiCaricamento(false)
+      return
+    }
+    const seq = ++fontiReqSeqRef.current
+    setFontiCaricamento(true)
+    fetch(`/api/admin/fonti/config?cliente_id=${encodeURIComponent(cliente_id)}`)
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`API error ${r.status}`))))
+      .then((j: { supportate?: string[]; fonti?: FonteClienteConfig[] }) => {
+        if (seq === fontiReqSeqRef.current) setFontiConfig(j)
+      })
+      .catch(() => {
+        if (seq === fontiReqSeqRef.current) setErrore('config fonti non raggiungibile')
+      })
+      .finally(() => {
+        if (seq === fontiReqSeqRef.current) setFontiCaricamento(false)
+      })
+  }
+
+  // POST /api/admin/fonti/bozza-da-pdf (multipart): DRAFT NON salvato, serve
+  // solo a prefillare il form; le keyword scartate vengono segnalate.
+  const bozzaDaPdf = async (file: File) => {
+    if (!prendi('fonti-bozza')) return
+    setBusy('fonti-bozza')
+    setErrore(null)
+    setMsg(null)
+    try {
+      const fd = new FormData()
+      fd.append('file', file)
+      if (fonteForm) fd.append('fonte', fonteForm)
+      const r = await fetch('/api/admin/fonti/bozza-da-pdf', { method: 'POST', body: fd })
+      const j: {
+        ok?: boolean
+        fonte?: string
+        fornitore?: { nome?: string; keywords?: string[]; instructions?: string }
+        keywords_scartate?: string[]
+        detail?: string
+      } = await r.json().catch(() => ({}))
+      if (!r.ok || !j.ok || !j.fornitore) {
+        setErrore(j.detail ?? `errore ${r.status}`)
+        return
+      }
+      if (j.fonte) setFonteForm(j.fonte)
+      setFornitoreNome(j.fornitore.nome ?? '')
+      setFornitoreKeywords((j.fornitore.keywords ?? []).join(', '))
+      setFornitoreIstruzioni(j.fornitore.instructions ?? '')
+      const scartate = j.keywords_scartate ?? []
+      setMsg(
+        `📄 Bozza generata per ${FONTE_LABELS[j.fonte ?? ''] ?? j.fonte ?? 'la fonte'}: form precompilato, controlla e salva` +
+          (scartate.length > 0
+            ? ` — ⚠️ keyword scartate perché assenti nel testo: ${scartate.join(', ')}`
+            : ''),
+      )
+    } catch {
+      setErrore('errore di rete')
+    } finally {
+      rilascia('fonti-bozza')
+      setBusy(null)
+    }
+  }
+
+  // POST /api/admin/fonti: valida lato client, salva il fornitore e ricarica
+  // la config del cliente. Chiave busy per cliente+fonte: configurazioni
+  // concorrenti su fonti diverse non si bloccano a vicenda.
+  const salvaFonte = async () => {
+    const nome = fornitoreNome.trim()
+    const keywords = fornitoreKeywords
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0)
+    const instructions = fornitoreIstruzioni.trim()
+    if (!fontiClienteId || !fonteForm || !nome || keywords.length === 0 || !instructions) {
+      setErrore(
+        'cliente, fonte, nome fornitore, almeno una keyword e le istruzioni di estrazione sono obbligatori',
+      )
+      return
+    }
+    const k = `fonti-salva:${fontiClienteId}:${fonteForm}`
+    if (!prendi(k)) return
+    setBusy(k)
+    setErrore(null)
+    setMsg(null)
+    try {
+      const r = await fetch('/api/admin/fonti', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          cliente_id: fontiClienteId,
+          fonte: fonteForm,
+          attivo: fonteAttiva,
+          fornitore: {
+            nome,
+            keywords,
+            drive_folder: fornitoreDrive.trim() || null,
+            instructions,
+          },
+        }),
+      })
+      const j: {
+        ok?: boolean
+        fonte?: string
+        fornitore_slug?: string
+        tabelle?: string[]
+        view_aggiornata?: boolean
+        detail?: string
+      } = await r.json().catch(() => ({}))
+      if (!r.ok || !j.ok) {
+        setErrore(j.detail ?? `errore ${r.status}`)
+        return
+      }
+      const label = FONTE_LABELS[j.fonte ?? fonteForm] ?? (j.fonte ?? fonteForm)
+      const tabelle = j.tabelle ?? []
+      const parti = [
+        `✅ Fonte ${label} configurata${j.fornitore_slug ? ` (fornitore ${j.fornitore_slug})` : ''}`,
+        tabelle.length > 0 ? `tabelle create: ${tabelle.join(', ')}` : null,
+        j.view_aggiornata ? 'view aggiornata' : null,
+      ].filter((p): p is string => Boolean(p))
+      setMsg(parti.join(' · '))
+      caricaFontiConfig(fontiClienteId)
+    } catch {
+      setErrore('errore di rete')
+    } finally {
+      rilascia(k)
+      setBusy(null)
+    }
+  }
+
   return (
     <div className="admin-workspace">
       <div className="admin-page">
@@ -525,12 +740,20 @@ export default function AdminUtentiPanel({ onExit }: { onExit: () => void }) {
           >
             Utenti
           </button>
+          <button
+            role="tab"
+            className={tab === 'fonti' ? 'admin-tab active' : 'admin-tab'}
+            onClick={() => setTab('fonti')}
+          >
+            🔌 Fonti
+          </button>
         </div>
         <div className="admin-guida" role="note">
           <b>Cliente</b> è l'organizzazione con il proprio catalogo e abbonamento;{' '}
           <b>utente</b> è la persona che accede con credenziali e vede i dati di un cliente.
           Usa <b>Clienti</b> per onboarding, piano e sospensione dell'organizzazione;
-          usa <b>Utenti</b> per account, password, impersonazione e blocco dell'accesso.
+          usa <b>Utenti</b> per account, password, impersonazione e blocco dell'accesso; usa <b>Fonti</b> per
+          configurare le fonti dati e i fornitori di ogni cliente.
         </div>
 
         {errore && <div className="admin-alert error">{errore}</div>}
@@ -613,9 +836,27 @@ export default function AdminUtentiPanel({ onExit }: { onExit: () => void }) {
                   />
                 </label>
               </div>
+              <div className="profilo-field">
+                <span className="profilo-label">Fonti da attivare subito (facoltative)</span>
+                <div className="etl-row etl-chips">
+                  {FONTI_TUTTE.map((f) => (
+                    <label
+                      key={f}
+                      className={`chip${nuovoClienteFonti.has(f) ? ' chip-active' : ''}`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={nuovoClienteFonti.has(f)}
+                        onChange={() => toggleNuovaFonte(f)}
+                      />{' '}
+                      {FONTE_LABELS[f] ?? f}
+                    </label>
+                  ))}
+                </div>
+              </div>
               <div className="admin-action-row">
                 <p>
-                  ID assegnato automaticamente dal nome visibile. Catalogo e fonti dati devono essere già predisposti; il cliente nasce attivo con abbonamento Base.
+                  ID assegnato automaticamente dal nome visibile. Catalogo e fonti dati devono essere già predisposti; il cliente nasce attivo con abbonamento Base. Le fonti spuntate vengono provisionate subito (schemi e tabelle dedicate).
                 </p>
                 <button
                   className="profilo-save"
@@ -850,7 +1091,7 @@ export default function AdminUtentiPanel({ onExit }: { onExit: () => void }) {
               )}
             </section>
           </>
-        ) : (
+        ) : tab === 'utenti' ? (
           <>
             <section className="admin-card create-card">
               <div className="admin-card-head">
@@ -1098,6 +1339,205 @@ export default function AdminUtentiPanel({ onExit }: { onExit: () => void }) {
                 </button>
               </div>
             )}
+            </section>
+          </>
+        ) : (
+          <>
+            <section className="admin-card">
+              <div className="admin-card-head">
+                <h3>Fonti configurate</h3>
+                <span>Stato delle fonti dati e dei fornitori del cliente</span>
+              </div>
+              <div className="admin-form-grid">
+                <label className="profilo-field">
+                  <span className="profilo-label">Cliente</span>
+                  <select
+                    className="profilo-input"
+                    value={fontiClienteId}
+                    onChange={(e) => {
+                      setFontiClienteId(e.target.value)
+                      setFontiConfig(null)
+                      setErrore(null)
+                      setMsg(null)
+                      caricaFontiConfig(e.target.value)
+                    }}
+                  >
+                    <option value="">— scegli cliente —</option>
+                    {clienti.map((c) => (
+                      <option key={c.cliente_id} value={c.cliente_id}>
+                        {c.nome || c.cliente_id}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+              {fontiCaricamento ? (
+                <p className="etl-msg">Caricamento configurazione…</p>
+              ) : fontiConfig === null ? (
+                <p className="etl-hint">
+                  Scegli un cliente per vedere le fonti configurate e i loro fornitori.
+                </p>
+              ) : (fontiConfig.fonti ?? []).length === 0 ? (
+                <div className="admin-empty">Nessuna fonte configurata per questo cliente.</div>
+              ) : (
+                <div className="table-wrapper">
+                  <table className="rev-table">
+                    <thead>
+                      <tr>
+                        <th>Fonte</th>
+                        <th>Stato</th>
+                        <th>Fornitore</th>
+                        <th>Keywords</th>
+                        <th>Cartella Drive</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {(fontiConfig.fonti ?? []).map((f) => {
+                        const fornitori = Object.entries(f.fornitori ?? {})
+                        return (
+                          <tr key={f.fonte}>
+                            <td>{FONTE_LABELS[f.fonte] ?? f.fonte}</td>
+                            <td>
+                              <span className={`admin-pill ${f.attivo ? 'ok' : 'bad'}`}>
+                                {f.attivo ? 'Attiva' : 'Disattivata'}
+                              </span>
+                            </td>
+                            <td>
+                              {fornitori.length === 0
+                                ? '—'
+                                : fornitori.map(([slug, v]) => v.nome ?? slug).join('; ')}
+                            </td>
+                            <td>
+                              {fornitori.flatMap(([, v]) => v.keywords ?? []).join(', ') || '—'}
+                            </td>
+                            <td>
+                              {fornitori
+                                .flatMap(([, v]) => (v.sources ?? []).map((s) => s.path ?? ''))
+                                .filter(Boolean)
+                                .join(', ') || '—'}
+                            </td>
+                          </tr>
+                        )
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
+
+            <section className="admin-card create-card">
+              <div className="admin-card-head">
+                <h3>Configura fonte</h3>
+                <span>Descrivi il fornitore a mano, o genera una bozza da un PDF di esempio</span>
+              </div>
+              <div className="admin-form-grid">
+                <label className="profilo-field">
+                  <span className="profilo-label">Fonte</span>
+                  <select
+                    className="profilo-input"
+                    value={fonteForm}
+                    onChange={(e) => setFonteForm(e.target.value)}
+                  >
+                    <option value="">— scegli fonte —</option>
+                    {(fontiConfig?.supportate ?? [...FONTI_TUTTE]).map((f) => (
+                      <option key={f} value={f}>
+                        {FONTE_LABELS[f] ?? f}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="profilo-field">
+                  <span className="profilo-label">Nome fornitore</span>
+                  <input
+                    className="profilo-input"
+                    value={fornitoreNome}
+                    onChange={(e) => setFornitoreNome(e.target.value)}
+                    placeholder="Es. Enel Energia S.p.A"
+                  />
+                </label>
+                <label className="profilo-field">
+                  <span className="profilo-label">Keywords</span>
+                  <input
+                    className="profilo-input"
+                    value={fornitoreKeywords}
+                    onChange={(e) => setFornitoreKeywords(e.target.value)}
+                    placeholder="enel, fornitura luce"
+                  />
+                  <span className="etl-hint">
+                    stringhe distintive presenti nel testo della bolletta, minuscole, separate da virgola
+                  </span>
+                </label>
+                <label className="profilo-field">
+                  <span className="profilo-label">Cartella Google Drive</span>
+                  <input
+                    className="profilo-input"
+                    value={fornitoreDrive}
+                    onChange={(e) => setFornitoreDrive(e.target.value)}
+                    placeholder="id o URL della cartella"
+                  />
+                  <span className="etl-hint">id o URL della cartella, opzionale</span>
+                </label>
+                <label className="profilo-field">
+                  <span className="profilo-label">Istruzioni di estrazione</span>
+                  <textarea
+                    className="profilo-input"
+                    rows={6}
+                    value={fornitoreIstruzioni}
+                    onChange={(e) => setFornitoreIstruzioni(e.target.value)}
+                    placeholder="come estrarre i dati: punto decimale, date GG/MM/AAAA, no dati personali"
+                  />
+                </label>
+                <div className="profilo-field">
+                  <span className="profilo-label">Stato</span>
+                  <label className={`chip${fonteAttiva ? ' chip-active' : ''}`}>
+                    <input
+                      type="checkbox"
+                      checked={fonteAttiva}
+                      onChange={(e) => setFonteAttiva(e.target.checked)}
+                    />{' '}
+                    Fonte attiva
+                  </label>
+                </div>
+              </div>
+              <input
+                ref={pdfBozzaRef}
+                type="file"
+                accept="application/pdf"
+                hidden
+                onChange={(e) => {
+                  const file = e.target.files?.[0]
+                  e.target.value = ''
+                  if (file) void bozzaDaPdf(file)
+                }}
+              />
+              <div className="admin-action-row">
+                <p>
+                  La bozza da PDF non salva nulla: precompila il form perché tu la controlli e la salvi.
+                  Keywords e istruzioni guidano il riconoscimento del fornitore e l'estrazione dei dati.
+                </p>
+                <div className="admin-clienti-actions">
+                  <button
+                    className="etl-btn"
+                    disabled={busy === 'fonti-bozza'}
+                    onClick={() => pdfBozzaRef.current?.click()}
+                  >
+                    {busy === 'fonti-bozza' ? '⏳ Analisi PDF…' : '📄 Bozza da PDF di esempio'}
+                  </button>
+                  <button
+                    className="profilo-save"
+                    disabled={
+                      !fontiClienteId ||
+                      !fonteForm ||
+                      busy === `fonti-salva:${fontiClienteId}:${fonteForm}`
+                    }
+                    onClick={() => void salvaFonte()}
+                  >
+                    {busy === `fonti-salva:${fontiClienteId}:${fonteForm}`
+                      ? 'Salvataggio…'
+                      : 'Salva configurazione fonte'}
+                  </button>
+                </div>
+              </div>
             </section>
           </>
         )}

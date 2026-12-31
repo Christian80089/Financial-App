@@ -334,8 +334,12 @@ _FONTE_EVIDENZE: dict[str, tuple] = {
 def _testo_pdf(data: bytes) -> str:
     """Testo del PDF (pypdf, come il notebook 01); '' se non estraibile."""
     try:
+        # PDF SEN/Maggior Tutela: alcuni file escono da pypdf con \x00
+        # interleaved che spezza le keyword del matching fornitori — si
+        # rimuovono qui (stesso fix in NB01 estrai_testo_pypdf).
         return "\n".join(
-            (page.extract_text() or "") for page in PdfReader(io.BytesIO(data)).pages
+            (page.extract_text() or "").replace("\x00", "")
+            for page in PdfReader(io.BytesIO(data)).pages
         )
     except Exception:
         logger.warning("Testo PDF non estraibile (%d byte)", len(data), exc_info=True)

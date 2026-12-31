@@ -1312,8 +1312,11 @@ def get_fonti(request: Request, refresh: bool = False):
     """Fonti CONFIGURATE del cliente, con stato reale e limiti del piano.
 
     Mostra solo fonti supportate con raw/header/dettaglio completi: righe
-    incomplete o di altre origini non finiscono nel pannello. La sidebar usa
-    le attive; il pannello può riattivare una disattivata. Cache 60s.
+    incomplete o di altre origini non finiscono nel pannello. Una fonte
+    senza DATI (tabella cur header vuota, anche se esistente) NON è
+    visibile: compare nella UI solo quando il primo run ETL carica i suoi
+    documenti. La sidebar usa le attive; il pannello può riattivare una
+    disattivata. Cache 60s.
     """
     try:
         ctx = _ctx_cliente(request, refresh)
@@ -1341,6 +1344,24 @@ def get_fonti(request: Request, refresh: bool = False):
         """)
     except Exception as exc:
         raise _internal_error("Errore lettura fonti cliente", exc)
+    # Visibilità = DATI: una fonte compare nella UI solo se la sua tabella
+    # cur header contiene almeno un documento (tabella vuota o appena creata
+    # → nascosta; compare quando il primo run ETL la popola). Best-effort:
+    # se il conteggio non riesce le fonti restano tutte visibili.
+    try:
+        _tabs = sorted({r["header_table"] for r in frows})
+        if _tabs:
+            _sql_presenza = "\nUNION ALL\n".join(
+                f"SELECT '{_esc_sql(t)}' AS tab, count(*) AS n "
+                f"FROM `{ctx['catalog']}`.`cur`.`{t}`"
+                for t in _tabs
+            )
+            _con_dati = {
+                r["tab"] for r in run_query(_sql_presenza) if (r.get("n") or 0) > 0
+            }
+            frows = [r for r in frows if r["header_table"] in _con_dati]
+    except Exception:
+        logger.warning("Conteggio documenti per fonti non riuscito", exc_info=True)
     fonti = [
         {
             "fonte": r["fonte"],
