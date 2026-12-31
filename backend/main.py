@@ -1360,10 +1360,16 @@ def get_fonti(request: Request, refresh: bool = False):
                 f"FROM `{ctx['catalog']}`.`cur`.`{t}`"
                 for t in _tabs
             )
-            _con_dati = {
-                r["tab"] for r in run_query(_sql_presenza) if (r.get("n") or 0) > 0
-            }
-            frows = [r for r in frows if r["header_table"] in _con_dati]
+            _presenza_rows = run_query(_sql_presenza)
+            # Una UNION ALL di count(*) restituisce SEMPRE una riga per
+            # tabella: un esito vuoto è anomalo (datasource locale/mock o
+            # guasto) e NON va interpretato come "nessun dato" — in quel
+            # caso le fonti restano tutte visibili (best-effort).
+            if _presenza_rows:
+                _con_dati = {
+                    r["tab"] for r in _presenza_rows if (r.get("n") or 0) > 0
+                }
+                frows = [r for r in frows if r["header_table"] in _con_dati]
     except Exception:
         logger.warning("Conteggio documenti per fonti non riuscito", exc_info=True)
     fonti = [
