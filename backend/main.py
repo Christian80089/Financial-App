@@ -26,7 +26,7 @@ from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlsplit
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
@@ -41,11 +41,11 @@ from fastapi.responses import (
 # Livello di accesso dati: backend Databricks (default) o locale su DuckDB,
 # selezionato dalla variabile d'ambiente DATA_BACKEND (vedi backend/datasource.py).
 try:
-    from .datasource import QueryTimeoutError, run_query  # pacchetto backend.* (uvicorn backend.main:app)
+    from .datasource import DATA_BACKEND, QueryTimeoutError, run_query  # pacchetto backend.* (uvicorn backend.main:app)
     from .login_page import _LOGIN_PAGE_HTML
     from . import redis_store
 except ImportError:
-    from datasource import QueryTimeoutError, run_query  # import come modulo top-level
+    from datasource import DATA_BACKEND, QueryTimeoutError, run_query  # import come modulo top-level
     from login_page import _LOGIN_PAGE_HTML
     import redis_store
 
@@ -69,9 +69,13 @@ logger = logging.getLogger(__name__)
 try:
     from .services.common import _internal_error  # pacchetto backend.* (uvicorn backend.main:app)
     from .services import uploads as uploads_service  # volume staging upload PDF (best-effort)
+    from .services import provisioning as _provisioning  # onboarding UC clienti dall'admin UI
+    from .services import gemini as _gemini_service  # bozze config fornitore (Google AI Studio)
 except ImportError:
     from services.common import _internal_error  # import come modulo top-level
     from services import uploads as uploads_service
+    from services import provisioning as _provisioning
+    from services import gemini as _gemini_service
 
 app = FastAPI(title="Dashboard Finanze: Bollette Luce, Gas, Acqua, TARI, Condominio, Costi ACI, Stipendio ed Estratti Conto")
 
@@ -2686,8 +2690,10 @@ def admin_utenti(request: Request):
 @app.post("/api/admin/clienti")
 def admin_crea_cliente(request: Request, payload: dict[str, Any]):
     """Crea un cliente con abbonamento Personale attivo e, se richiesto, un
-    account iniziale. Il catalogo e la connessione Drive del cliente devono
-    essere già predisposti: l'onboarding delle fonti rimane separato."""
+    account iniziale. Il catalogo Unity Catalog del cliente è provisionato
+    automaticamente (schemi raw/cur/staging + volume uploads); con 'fonti'
+    nel payload vengono create anche le tabelle delle fonti richieste e la
+    view di overview. La connessione Drive resta da predisporre a parte."""
     admin = _require_admin(request)
     nome = str(payload.get("nome") or "").strip()
     uc_catalog = str(payload.get("uc_catalog") or "").strip().lower()
@@ -2695,6 +2701,18 @@ def admin_crea_cliente(request: Request, payload: dict[str, Any]):
     identita = str(payload.get("identita") or "").strip().lower()
     password = payload.get("password")
     valid_al = str(payload.get("valido_al") or "").strip()
+    # Fonti facoltative da provisionare subito (tabelle raw/cur della fonte
+    # + view di overview): devono essere tra quelle supportate.
+    fonti = payload.get("fonti") or []
+    if not isinstance(fonti, list) or any(not isinstance(f, str) for f in fonti):
+        raise HTTPException(status_code=400, detail="'fonti' deve essere una lista di stringhe")
+    fonti = [f.strip() for f in fonti if f.strip()]
+    non_supportate = [f for f in fonti if f not in _provisioning.FONTI_SUPPORTATE]
+    if non_supportate:
+        raise HTTPException(
+            status_code=400,
+            detail=f"fonti non supportate: {', '.join(non_supportate)}",
+        )
     piano_id = str(payload.get("piano_id") or "personal").strip()
     if not piano_id:
         raise HTTPException(status_code=400, detail="piano_id non valido")
@@ -2779,6 +2797,40 @@ def admin_crea_cliente(request: Request, payload: dict[str, Any]):
             ]
             if usati:
                 raise HTTPException(status_code=409, detail=f"identita già esistente: {identita}")
+        # --- Provisioning UC del cliente, PRIMA delle INSERT config ---
+        # Se fallisce: nessuna riga config scritta, il cliente NON è creato
+        # (gli oggetti UC già creati sono idempotenti al retry). Con backend
+        # locale (DuckDB) il provisioning non è disponibile.
+        if DATA_BACKEND != "databricks":
+            raise HTTPException(
+                status_code=400, detail="provisioning disponibile solo con backend Databricks"
+            )
+        try:
+            prov = _provisioning.provisiona_cliente(uc_catalog, admin)
+        except Exception as exc:
+            # RuntimeError/ValueError = motivo già chiaro dal modulo (es.
+            # permessi CREATE CATALOG mancanti): lo si mostra all'admin.
+            if isinstance(exc, (RuntimeError, ValueError)):
+                raise HTTPException(
+                    status_code=500, detail=f"provisioning fallito: {exc}"
+                ) from exc
+            raise _internal_error(f"Provisioning del catalog '{uc_catalog}' fallito", exc)
+        prov_fonti: list[str] = []
+        prov_tabelle: list[str] = []
+        for fonte in fonti:
+            try:
+                pf = _provisioning.provisiona_fonte(uc_catalog, fonte)
+                prov_fonti.append(fonte)
+                prov_tabelle.extend(pf.get("tabelle") or [])
+            except Exception as exc:
+                if isinstance(exc, (RuntimeError, ValueError)):
+                    raise HTTPException(
+                        status_code=500,
+                        detail=f"provisioning della fonte '{fonte}' fallito: {exc}",
+                    ) from exc
+                raise _internal_error(
+                    f"Provisioning della fonte '{fonte}' nel catalog '{uc_catalog}' fallito", exc
+                )
         run_query(
             f"INSERT INTO {CONFIG_SCHEMA}.clienti "
             f"(cliente_id, nome, uc_catalog, stato, creato_at, aggiornato_at, "
@@ -2821,7 +2873,361 @@ def admin_crea_cliente(request: Request, payload: dict[str, Any]):
         "identita": identita or None,
         "generata": generata if identita else False,
         "password": str(password) if identita and generata else None,
+        # Esito del provisioning UC del cliente (catalog + fonti richieste).
+        "provisioning": {
+            "ok": True,
+            "grant_etl": prov.get("grant_etl"),
+            "fonti": prov_fonti,
+            "tabelle": prov_tabelle,
+        },
     }
+
+
+def _drive_folder_id(drive_folder: str) -> str:
+    """Id della cartella Google Drive da URL completo o dall'id nudo."""
+    v = (drive_folder or "").strip()
+    if not v:
+        return ""
+    m = re.search(r"drive\.google\.com/drive/(?:u/\d+/)?folders/([A-Za-z0-9_-]+)", v)
+    if m:
+        return m.group(1)
+    # id nudo (già solo l'identificativo della cartella)
+    return v
+
+
+@app.post("/api/admin/fonti")
+def admin_configura_fonte(request: Request, payload: dict[str, Any]):
+    """Configura (UPSERT) una fonte di un cliente dall'admin UI.
+
+    Payload: {cliente_id, fonte, attivo (default true), fornitore:
+    {nome (obbligatorio), keywords (lista non vuota, obbligatoria),
+    drive_folder (opzionale: URL di cartella Google Drive o id nudo),
+    instructions (obbligatorie)}}. La riga config.fonti_cliente è un
+    UPSERT: se la fonte non esiste, il template (tabelle, fornitore_col,
+    mandatory, schema_json) arriva dalla stessa fonte del cliente 'primario'
+    (fallback 'demo') — un cliente nuovo parte così con la struttura
+    standard del framework. Se la fonte è attiva e le tabelle cur mancano,
+    crea anche tabelle raw/cur (provisioning) e aggiorna la view di overview.
+    """
+    admin = _require_admin(request)
+    cliente_id = str(payload.get("cliente_id") or "").strip()
+    fonte = str(payload.get("fonte") or "").strip()
+    attivo = True if payload.get("attivo") is None else bool(payload.get("attivo"))
+    fornitore = payload.get("fornitore") or {}
+    if not isinstance(fornitore, dict):
+        raise HTTPException(status_code=400, detail="'fornitore' deve essere un oggetto")
+    nome_fornitore = str(fornitore.get("nome") or "").strip()
+    keywords = [str(k).strip().lower() for k in (fornitore.get("keywords") or []) if str(k).strip()]
+    drive_folder = str(fornitore.get("drive_folder") or "").strip()
+    instructions = str(fornitore.get("instructions") or "").strip()
+    if not cliente_id:
+        raise HTTPException(status_code=400, detail="cliente_id mancante")
+    if not fonte or fonte not in _provisioning.FONTI_SUPPORTATE:
+        raise HTTPException(status_code=400, detail=f"fonte non valida: {fonte!r}")
+    if not nome_fornitore:
+        raise HTTPException(status_code=400, detail="'fornitore.nome' mancante")
+    if not fornitore.get("keywords") or not keywords:
+        raise HTTPException(status_code=400, detail="'fornitore.keywords' obbligatoria: serve una lista non vuota")
+    if not instructions:
+        raise HTTPException(status_code=400, detail="'fornitore.instructions' obbligatoria")
+    # Slug del fornitore dal nome ("Enel Energia" → "enel_energia").
+    slug_fornitore = re.sub(r"_+", "_", re.sub(r"[^a-z0-9]+", "_", nome_fornitore.lower())).strip("_")
+    if not slug_fornitore:
+        raise HTTPException(status_code=400, detail=f"fornitore.nome non valido: {nome_fornitore!r}")
+    drive_id = _drive_folder_id(drive_folder)
+    try:
+        clienti = run_query(
+            f"SELECT uc_catalog, stato FROM {CONFIG_SCHEMA}.clienti "
+            f"WHERE cliente_id = '{_esc_sql(cliente_id)}' LIMIT 1"
+        )
+    except Exception as exc:
+        raise _internal_error("Errore lettura cliente", exc)
+    if not clienti:
+        raise HTTPException(status_code=404, detail=f"cliente non trovato: {cliente_id}")
+    if clienti[0]["stato"] != "attivo":
+        raise HTTPException(status_code=400, detail=f"cliente non attivo: {cliente_id}")
+    uc_catalog = clienti[0]["uc_catalog"]
+    # JSON della colonna fornitori: {slug: {nome, keywords, sources, instructions}}
+    # (stesso formato letto da _ctx_cliente e dalla verifica fonte↔PDF ETL).
+    fornitori_json = json.dumps(
+        {slug_fornitore: {
+            "nome": nome_fornitore,
+            "keywords": keywords,
+            "sources": [{"type": "drive", "path": drive_id}] if drive_id else [],
+            "instructions": instructions,
+        }},
+        ensure_ascii=False,
+    )
+    tabelle: list[str] = []
+    view_aggiornata = False
+    # Sezione critica sotto lock per-cliente (come toggle_fonte): check
+    # limite piano (solo fonte NUOVA e attiva) e UPSERT indivisibili
+    # rispetto ad altri toggle/config della stessa fonte.
+    with _lock_fonti(cliente_id):
+        try:
+            esistente = run_query(
+                f"SELECT raw_table, header_table, dettaglio_table FROM {CONFIG_SCHEMA}.fonti_cliente "
+                f"WHERE cliente_id = '{_esc_sql(cliente_id)}' AND fonte = '{_esc_sql(fonte)}' LIMIT 1"
+            )
+            if not esistente and attivo:
+                # Limite fonti attive del piano (stesso criterio di toggle_fonte):
+                # n_attive prima dell'INSERT + 1 deve restare nel limite.
+                piano = _piano_attivo(cliente_id) or {}
+                max_fonti = piano.get("max_fonti")
+                if max_fonti is not None:
+                    n_attive = run_query(
+                        f"SELECT COUNT(*) AS n FROM {CONFIG_SCHEMA}.fonti_cliente "
+                        f"WHERE cliente_id = '{_esc_sql(cliente_id)}' AND attivo = true"
+                    )[0]["n"]
+                    if int(n_attive) + 1 > int(max_fonti):
+                        raise HTTPException(
+                            status_code=403,
+                            detail=(
+                                f"il piano '{piano.get('nome') or piano.get('piano_id')}' consente {max_fonti} fonti attive: "
+                                "disattivare altre fonti prima di attivarne una nuova"
+                            ),
+                        )
+            if esistente:
+                riga = esistente[0]
+                # Aggiorna solo i campi gestiti dall'admin: stato e fornitori
+                # (tabelle e template della riga restano quelli del cliente).
+                run_query(
+                    f"UPDATE {CONFIG_SCHEMA}.fonti_cliente "
+                    f"SET attivo = {'true' if attivo else 'false'}, "
+                    f"fornitori = '{_esc_sql(fornitori_json)}' "
+                    f"WHERE cliente_id = '{_esc_sql(cliente_id)}' AND fonte = '{_esc_sql(fonte)}'"
+                )
+            else:
+                # Template: riga della stessa fonte del cliente 'primario',
+                # fallback 'demo' (schema standard del framework).
+                tmpl = run_query(
+                    f"SELECT raw_table, header_table, dettaglio_table, fornitore_col, mandatory, schema_json "
+                    f"FROM {CONFIG_SCHEMA}.fonti_cliente "
+                    f"WHERE cliente_id = 'primario' AND fonte = '{_esc_sql(fonte)}' LIMIT 1"
+                ) or run_query(
+                    f"SELECT raw_table, header_table, dettaglio_table, fornitore_col, mandatory, schema_json "
+                    f"FROM {CONFIG_SCHEMA}.fonti_cliente "
+                    f"WHERE cliente_id = 'demo' AND fonte = '{_esc_sql(fonte)}' LIMIT 1"
+                )
+                if not tmpl:
+                    raise HTTPException(
+                        status_code=500,
+                        detail=f"template config della fonte '{fonte}' non trovato (né 'primario' né 'demo')",
+                    )
+                t = dict(tmpl[0])
+                mancanti = [
+                    c for c in ("raw_table", "header_table", "dettaglio_table",
+                                "fornitore_col", "mandatory", "schema_json")
+                    if not str(t.get(c) or "").strip()
+                ]
+                if mancanti:
+                    raise HTTPException(
+                        status_code=500,
+                        detail=(
+                            f"template config della fonte '{fonte}' incompleto "
+                            f"(campi mancanti: {', '.join(mancanti)})"
+                        ),
+                    )
+                riga = t
+                run_query(
+                    f"INSERT INTO {CONFIG_SCHEMA}.fonti_cliente "
+                    f"(cliente_id, fonte, raw_table, header_table, dettaglio_table, "
+                    f"fornitore_col, mandatory, fornitori, schema_json, attivo) VALUES ("
+                    f"'{_esc_sql(cliente_id)}', '{_esc_sql(fonte)}', '{_esc_sql(t['raw_table'])}', "
+                    f"'{_esc_sql(t['header_table'])}', '{_esc_sql(t['dettaglio_table'])}', "
+                    f"'{_esc_sql(t['fornitore_col'])}', '{_esc_sql(t['mandatory'])}', "
+                    f"'{_esc_sql(fornitori_json)}', '{_esc_sql(t['schema_json'])}', "
+                    f"{'true' if attivo else 'false'})"
+                )
+            # Fonte attiva con tabelle cur assenti → provisioning (creazione
+            # idempotente di raw + cur e view di overview).
+            if attivo:
+                header_reale = str(riga.get("header_table") or "").strip()
+                dettaglio_reale = str(riga.get("dettaglio_table") or "").strip()
+                try:
+                    n_cur = run_query(
+                        f"SELECT COUNT(*) AS n FROM {uc_catalog}.information_schema.tables "
+                        f"WHERE table_schema = 'cur' AND table_name IN "
+                        f"('{_esc_sql(header_reale)}', '{_esc_sql(dettaglio_reale)}')"
+                    )[0]["n"]
+                    cur_ok = int(n_cur) == 2
+                except Exception:
+                    cur_ok = False  # catalog assente o non leggibile: le tabelle mancano
+                if not cur_ok:
+                    if DATA_BACKEND != "databricks":
+                        raise HTTPException(
+                            status_code=400,
+                            detail="provisioning disponibile solo con backend Databricks",
+                        )
+                    try:
+                        pf = _provisioning.provisiona_fonte(uc_catalog, fonte)
+                    except Exception as exc:
+                        if isinstance(exc, (RuntimeError, ValueError)):
+                            raise HTTPException(
+                                status_code=500,
+                                detail=f"provisioning della fonte '{fonte}' fallito: {exc}",
+                            ) from exc
+                        raise _internal_error(
+                            f"Provisioning della fonte '{fonte}' nel catalog '{uc_catalog}' fallito", exc
+                        )
+                    tabelle = pf.get("tabelle") or []
+                    view_aggiornata = bool(pf.get("view"))
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise _internal_error(f"Errore configurazione fonte '{fonte}'", exc)
+        _cliente_cache.pop(cliente_id, None)
+        _api_cache_invalidate(cliente_id, "fonti")
+        _audit(admin, "fonte_configurata", cliente_id,
+               dettaglio=f"fonte={fonte} fornitore={slug_fornitore}", ip=_client_ip(request))
+    return {
+        "ok": True,
+        "fonte": fonte,
+        "fornitore_slug": slug_fornitore,
+        "tabelle": tabelle,
+        "view_aggiornata": view_aggiornata,
+    }
+
+
+@app.post("/api/admin/fonti/bozza-da-pdf")
+async def admin_bozza_fonte_da_pdf(
+    request: Request, fonte: str = Form(""), file: UploadFile = File(...),
+):
+    """Genera una BOZZA di configurazione fonte dal testo di un PDF.
+
+    DRAFT ONLY: chiamata Gemini (services/gemini.py) che propone
+    {fonte, fornitore{nome, keywords, instructions}}; nessuna scrittura nel
+    config. Le keyword proposte sono filtrate a quelle effettivamente
+    presenti nel testo del PDF (case-insensitive). Per salvare la bozza si
+    usa POST /api/admin/fonti con il payload risultante.
+    """
+    _require_admin(request)
+    fonte = (fonte or "").strip()
+    # _testo_pdf è già definito in routers/etl.py (pypdf): si riusa invece di
+    # duplicare l'estrazione; import locale per evitare cicli a import-time.
+    try:
+        from .routers.etl import UPLOAD_MAX_FILE_MB, _testo_pdf
+    except ImportError:
+        from routers.etl import UPLOAD_MAX_FILE_MB, _testo_pdf
+    data = await file.read()
+    if len(data) > UPLOAD_MAX_FILE_MB * 1024 * 1024:
+        raise HTTPException(
+            status_code=400, detail=f"PDF troppo grande: massimo {UPLOAD_MAX_FILE_MB} MB"
+        )
+    testo = _testo_pdf(data)
+    if not (testo or "").strip():
+        raise HTTPException(status_code=400, detail="testo non estraibile dal PDF")
+    testo = testo[:30000]  # limite di contesto: il testo oltre i 30k char è tagliato
+    prompt = (
+        "Sei un assistente esperto di documenti amministrativi italiani "
+        "(bollette luce/gas/acqua, avvisi TARI, spese condominiali, bolli auto, "
+        "fatture internet, polizze assicurative, buste paga, estratti conto).\n"
+        "Analizza il TESTO del documento riportato in fondo al messaggio e "
+        "proponi la configurazione della fonte documentale a cui appartiene.\n\n"
+        "Restituisci ESCLUSIVAMENTE un oggetto JSON con questa struttura:\n"
+        '{"fonte": "una tra: luce, gas, acqua, tari, condominio, aci, internet, '
+        'assicurazioni, stipendio, estratti_conto",\n'
+        ' "fornitore": {\n'
+        '  "nome": "nome dell\'emittente o del fornitore",\n'
+        '  "keywords": ["da 3 a 6 parole chiave distintive del fornitore, '
+        "minuscole, senza accenti, NON generiche (evita parole come fattura, "
+        'documento, totale, importo)"],\n'
+        '  "instructions": "istruzioni in italiano (2-4 frasi) su come '
+        'riconoscere i documenti di questo fornitore e quali dati estrarre"\n'
+        " }}\n"
+        "Nessun testo fuori dal JSON."
+    )
+    try:
+        bozza = _gemini_service.gemini_json(prompt, testo)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502, detail=f"bozza non generata (Gemini): {exc}"
+        ) from exc
+    fornitore_bozza = bozza.get("fornitore") or {}
+    if not isinstance(fornitore_bozza, dict):
+        fornitore_bozza = {}
+    # La fonte passata dall'utente vince su quella proposta dal modello.
+    fonte_finale = fonte or str(bozza.get("fonte") or "").strip()
+    if fonte_finale not in _provisioning.FONTI_SUPPORTATE:
+        raise HTTPException(status_code=400, detail=f"fonte non valida: {fonte_finale!r}")
+    nome_bozza = str(fornitore_bozza.get("nome") or "").strip()
+    kw_bozza = [str(k).strip().lower() for k in (fornitore_bozza.get("keywords") or []) if str(k).strip()]
+    # Le keyword devono essere presenti nel testo del PDF (case-insensitive):
+    # quelle assenti sono scartate e riportate; se non ne resta nessuna la
+    # bozza non è affidabile.
+    testo_lower = testo.lower()
+    keywords_ok = [k for k in kw_bozza if k in testo_lower]
+    keywords_scartate = [k for k in kw_bozza if k not in testo_lower]
+    if not keywords_ok:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "nessuna keyword della bozza presente nel testo del PDF "
+                f"(scartate: {', '.join(kw_bozza) if kw_bozza else 'nessuna proposta'})"
+            ),
+        )
+    instructions_bozza = str(fornitore_bozza.get("instructions") or "").strip()
+    if not instructions_bozza:
+        raise HTTPException(
+            status_code=400, detail="'fornitore.instructions' obbligatoria: bozza senza istruzioni"
+        )
+    return {
+        "ok": True,
+        "fonte": fonte_finale,
+        "fornitore": {"nome": nome_bozza, "keywords": keywords_ok, "instructions": instructions_bozza},
+        "keywords_scartate": keywords_scartate,
+        "da_salvare_con": "POST /api/admin/fonti",
+    }
+
+
+@app.get("/api/admin/fonti/config")
+def admin_fonti_config(request: Request, cliente_id: str = ""):
+    """Config fonti per l'admin UI.
+
+    Senza `cliente_id`: solo l'elenco delle fonti supportate. Con
+    `cliente_id`: valida il cliente (404) e ritorna TUTTE le righe
+    config.fonti_cliente del cliente — anche le fonti NON attive — con
+    `attivo` normalizzato a bool e `fornitori` già parsed da JSON.
+    """
+    _require_admin(request)
+    cliente_id = (cliente_id or "").strip()
+    supportate = list(_provisioning.FONTI_SUPPORTATE)
+    if not cliente_id:
+        return {"supportate": supportate, "fonti": []}
+    try:
+        clienti = run_query(
+            f"SELECT cliente_id FROM {CONFIG_SCHEMA}.clienti "
+            f"WHERE cliente_id = '{_esc_sql(cliente_id)}' LIMIT 1"
+        )
+        if not clienti:
+            raise HTTPException(status_code=404, detail=f"cliente non trovato: {cliente_id}")
+        righe = run_query(
+            f"SELECT fonte, attivo, raw_table, header_table, dettaglio_table, fornitori "
+            f"FROM {CONFIG_SCHEMA}.fonti_cliente "
+            f"WHERE cliente_id = '{_esc_sql(cliente_id)}' ORDER BY fonte"
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise _internal_error("Errore lettura config fonti", exc)
+    fonti = []
+    for r in righe:
+        # Parsing tollerante del JSON fornitori (come _ctx_cliente).
+        try:
+            fornitori = json.loads(r.get("fornitori") or "{}")
+        except Exception:
+            fornitori = {}
+        if not isinstance(fornitori, dict):
+            fornitori = {}
+        fonti.append({
+            "fonte": r["fonte"],
+            "attivo": str(r.get("attivo")).strip().lower() == "true",
+            "raw_table": r.get("raw_table"),
+            "header_table": r.get("header_table"),
+            "dettaglio_table": r.get("dettaglio_table"),
+            "fornitori": fornitori,
+        })
+    return {"supportate": supportate, "fonti": fonti}
 
 
 @app.post("/api/admin/utenti")
