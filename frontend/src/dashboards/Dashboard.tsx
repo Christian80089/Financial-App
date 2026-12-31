@@ -352,15 +352,41 @@ export default function Dashboard({ tipo }: { tipo: 'luce' | 'gas' | 'acqua' | '
         ? meseConfronto
         : defaultKey
     const [annoUltimo, meseUltimo] = lastKey.split('-').map(Number)
-    const chiavePrec = annuale
-      ? String(annoUltimo - 1)
-      : meseUltimo === 1
-        ? `${annoUltimo - 1}-12`
-        : `${annoUltimo}-${String(meseUltimo - 1).padStart(2, '0')}`
-    const chiaveYoy = annuale ? chiavePrec : `${annoUltimo - 1}-${String(meseUltimo).padStart(2, '0')}`
     const last = perMese.get(lastKey)!
-    const prev = perMese.get(chiavePrec) ?? null
-    const yoy = perMese.get(chiaveYoy) ?? null
+    // Chiave del mese (y, m) con gestione del cambio d'anno.
+    const meseKey = (y: number, m: number): string => {
+      const yy = y + Math.floor((m - 1) / 12)
+      const mm = (((m - 1) % 12) + 12) % 12 + 1
+      return `${yy}-${String(mm).padStart(2, '0')}`
+    }
+    // Fatturazione non mensile (es. bollette bimestrali): il mese precedente e
+    // lo stesso mese dell'anno prima possono non avere bollette, e il confronto
+    // risultava n.d. Senza inventare dati: il "prec." diventa l'ultimo mese
+    // CON DATI entro 3 mesi, lo YoY il mese con dati più vicino dell'anno
+    // prima (stesso mese, poi ±1 per i bimestri sfasati). L'intestazione della
+    // tabella mostra sempre il mese effettivamente usato: nessun fallback
+    // silenzioso; senza dati entro la finestra resta n.d.
+    let prevKey: string | null = null
+    let yoyKey: string | null = null
+    if (annuale) {
+      prevKey = String(annoUltimo - 1)
+      yoyKey = prevKey
+    } else {
+      for (let k = 1; k <= 3 && !prevKey; k++) {
+        const key = meseKey(annoUltimo, meseUltimo - k)
+        if (perMese.has(key)) prevKey = key
+      }
+      for (const k of [0, -1, 1]) {
+        const key = meseKey(annoUltimo - 1, meseUltimo + k)
+        if (!yoyKey && perMese.has(key)) yoyKey = key
+      }
+    }
+    const prev = prevKey ? (perMese.get(prevKey) ?? null) : null
+    const yoy = yoyKey ? (perMese.get(yoyKey) ?? null) : null
+    const prevAdiacente =
+      annuale || prevKey === null || prevKey === meseKey(annoUltimo, meseUltimo - 1)
+    const yoyEsatto =
+      annuale || yoyKey === null || yoyKey === meseKey(annoUltimo - 1, meseUltimo)
     const prezzo = (v: { eur: number; consumo: number } | null | undefined) =>
       v && v.consumo > 0 ? v.eur / v.consumo : null
     return {
@@ -371,6 +397,10 @@ export default function Dashboard({ tipo }: { tipo: 'luce' | 'gas' | 'acqua' | '
       last,
       prev,
       yoy,
+      prevKey,
+      yoyKey,
+      prevAdiacente,
+      yoyEsatto,
       spesa: {
         last: last.eur,
         dPrev: deltaEuro(last.eur, prev?.eur),
@@ -1222,7 +1252,7 @@ export default function Dashboard({ tipo }: { tipo: 'luce' | 'gas' | 'acqua' | '
                       className="kpi-label"
                       title={confronto.annuale
                         ? "Anno selezionato: spesa, consumo e prezzo medio rispetto all'anno precedente. n.d. = periodo o consumo assente."
-                        : "Mese selezionato: spesa, consumo e prezzo medio rispetto al mese precedente e allo stesso mese dell'anno prima. n.d. = periodo o consumo assente."}
+                        : "Mese selezionato: spesa, consumo e prezzo medio rispetto al mese precedente e allo stesso mese dell'anno prima. Con fatturazione non mensile (bimestrale/trimestrale) il confronto usa l'ultimo mese con dati, indicato nell'intestazione. n.d. = periodo o consumo assente."}
                     >
                       {confronto.annuale ? 'Confronto anni' : 'Confronto periodi'}
                     </span>
@@ -1250,11 +1280,33 @@ export default function Dashboard({ tipo }: { tipo: 'luce' | 'gas' | 'acqua' | '
                         <th className="right">{confronto.annuale ? 'Anno' : 'Ultimo'}</th>
                         {!confronto.annuale && (
                           <>
-                            <th className="right">Mese prec.</th>
+                            <th
+                              className="right"
+                              title={
+                                confronto.prevAdiacente || !confronto.prevKey
+                                  ? 'Mese precedente'
+                                  : "Fatturazione non mensile: il mese precedente non ha bollette, il confronto usa l'ultimo mese con dati"
+                              }
+                            >
+                              {confronto.prevKey && !confronto.prevAdiacente
+                                ? monthLabel(confronto.prevKey)
+                                : 'Mese prec.'}
+                            </th>
                             <th className="right">Δ MoM</th>
                           </>
                         )}
-                        <th className="right">Anno prec.</th>
+                        <th
+                          className="right"
+                          title={
+                            confronto.annuale || confronto.yoyEsatto || !confronto.yoyKey
+                              ? 'Anno precedente'
+                              : "Fatturazione non mensile: lo stesso mese dell'anno prima non ha bollette, il confronto usa il mese con dati più vicino"
+                          }
+                        >
+                          {confronto.yoyKey && !confronto.annuale && !confronto.yoyEsatto
+                            ? monthLabel(confronto.yoyKey)
+                            : 'Anno prec.'}
+                        </th>
                         <th className="right">Δ YoY</th>
                       </tr>
                     </thead>
