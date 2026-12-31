@@ -30,6 +30,13 @@ interface ClienteAdmin {
   cliente_id: string
   nome?: string | null
   stato?: string | null
+  uc_catalog?: string | null
+  drive_connection?: string | null
+  nome_persona?: string | null
+  cognome?: string | null
+  email_personale?: string | null
+  telefono?: string | null
+  indirizzo?: string | null
   piano_id?: string | null
   valido_dal?: string | null
   valido_al?: string | null
@@ -158,6 +165,18 @@ export default function AdminUtentiPanel({ onExit }: { onExit: () => void }) {
   const [showNuovaPwd, setShowNuovaPwd] = useState(false)
   const [piani, setPiani] = useState<PianoAdmin[]>([])
   const [rinnovoAperto, setRinnovoAperto] = useState<string | null>(null)
+  // Modifica cliente: cliente_id del form aperto + campi anagrafici (prefill
+  // dai dati del cliente quando si apre il form).
+  const [modificaAperto, setModificaAperto] = useState<string | null>(null)
+  const [editForm, setEditForm] = useState({
+    nome: '',
+    nome_persona: '',
+    cognome: '',
+    email_personale: '',
+    telefono: '',
+    indirizzo: '',
+    drive_connection: '',
+  })
   const [passwordAperto, setPasswordAperto] = useState<string | null>(null)
   const [rinnovoAl, setRinnovoAl] = useState<Record<string, string>>({})
   const [rinnovoPiano, setRinnovoPiano] = useState<Record<string, string>>({})
@@ -446,6 +465,47 @@ export default function AdminUtentiPanel({ onExit }: { onExit: () => void }) {
       setErrore('errore di rete')
     } finally {
       rilascia('nuovo-cliente')
+      setBusy(null)
+    }
+  }
+
+  const salvaModificaCliente = async (clienteId: string) => {
+    const key = `${clienteId}:modifica`
+    if (!prendi(key)) return
+    setBusy(key)
+    setErrore(null)
+    setMsg(null)
+    try {
+      const r = await fetch('/api/admin/clienti/modifica', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          cliente_id: clienteId,
+          nome: editForm.nome.trim(),
+          nome_persona: editForm.nome_persona.trim() || null,
+          cognome: editForm.cognome.trim() || null,
+          email_personale: editForm.email_personale.trim() || null,
+          telefono: editForm.telefono.trim() || null,
+          indirizzo: editForm.indirizzo.trim() || null,
+          drive_connection: editForm.drive_connection.trim() || null,
+        }),
+      })
+      const j: { ok?: boolean; campi?: string[]; detail?: string } =
+        await r.json().catch(() => ({}))
+      if (!r.ok) {
+        setErrore(j.detail ?? `errore ${r.status}`)
+        return
+      }
+      const n = (j.campi ?? []).length
+      setMsg(
+        `✅ Cliente ${clienteId} aggiornato${n > 0 ? ` (${n} campi modificati)` : ' — nessuna modifica'}`,
+      )
+      setModificaAperto(null)
+      ricarica()
+    } catch {
+      setErrore('errore di rete')
+    } finally {
+      rilascia(key)
       setBusy(null)
     }
   }
@@ -924,6 +984,7 @@ export default function AdminUtentiPanel({ onExit }: { onExit: () => void }) {
                         const kSosp = `${c.cliente_id}:sospendi`
                         const kRiatt = `${c.cliente_id}:riattiva`
                         const kRinn = `${c.cliente_id}:rinnova`
+                        const kMod = `${c.cliente_id}:modifica`
                         const kCliS = `${c.cliente_id}:cliente_sospende`
                         const kCliA = `${c.cliente_id}:cliente_attiva`
                         return (
@@ -949,6 +1010,28 @@ export default function AdminUtentiPanel({ onExit }: { onExit: () => void }) {
                               </td>
                               <td>
                                 <div className="admin-clienti-actions">
+                                  <button
+                                    className="etl-btn"
+                                    disabled={busy === kMod}
+                                    title="Modifica nome, anagrafica di contatto e connessione Drive del cliente"
+                                    onClick={() => {
+                                      setRinnovoAperto(null)
+                                      setModificaAperto(
+                                        modificaAperto === c.cliente_id ? null : c.cliente_id,
+                                      )
+                                      setEditForm({
+                                        nome: c.nome ?? '',
+                                        nome_persona: c.nome_persona ?? '',
+                                        cognome: c.cognome ?? '',
+                                        email_personale: c.email_personale ?? '',
+                                        telefono: c.telefono ?? '',
+                                        indirizzo: c.indirizzo ?? '',
+                                        drive_connection: c.drive_connection ?? '',
+                                      })
+                                    }}
+                                  >
+                                    {busy === kMod ? '…' : '✏️ Modifica'}
+                                  </button>
                                   {rinnovoAperto === c.cliente_id ? (
                                     <button className="etl-btn" onClick={() => setRinnovoAperto(null)}>
                                       Annulla
@@ -959,6 +1042,7 @@ export default function AdminUtentiPanel({ onExit }: { onExit: () => void }) {
                                       disabled={busy === kRinn}
                                       title="Rinnova l'abbonamento"
                                       onClick={() => {
+                                        setModificaAperto(null)
                                         setRinnovoAperto(c.cliente_id)
                                         setRinnovoAl((m) => ({
                                           ...m,
@@ -1058,6 +1142,107 @@ export default function AdminUtentiPanel({ onExit }: { onExit: () => void }) {
                                       }
                                     >
                                       {busy === kRinn ? '…' : 'Applica'}
+                                    </button>
+                                  </div>
+                                </td>
+                              </tr>
+                            )}
+                            {modificaAperto === c.cliente_id && (
+                              <tr className="admin-clienti-rinnovo">
+                                <td colSpan={6}>
+                                  <div className="admin-form-inline">
+                                    <label className="profilo-field">
+                                      <span className="profilo-label">Nome cliente</span>
+                                      <input
+                                        className="profilo-input"
+                                        value={editForm.nome}
+                                        onChange={(e) =>
+                                          setEditForm((f) => ({ ...f, nome: e.target.value }))
+                                        }
+                                      />
+                                    </label>
+                                    <label className="profilo-field">
+                                      <span className="profilo-label">Catalogo UC</span>
+                                      <input
+                                        className="profilo-input"
+                                        value={c.uc_catalog ?? ''}
+                                        disabled
+                                        title="Il catalogo contiene i dati del cliente e non è modificabile"
+                                      />
+                                    </label>
+                                    <label className="profilo-field">
+                                      <span className="profilo-label">Nome persona</span>
+                                      <input
+                                        className="profilo-input"
+                                        value={editForm.nome_persona}
+                                        onChange={(e) =>
+                                          setEditForm((f) => ({ ...f, nome_persona: e.target.value }))
+                                        }
+                                      />
+                                    </label>
+                                    <label className="profilo-field">
+                                      <span className="profilo-label">Cognome</span>
+                                      <input
+                                        className="profilo-input"
+                                        value={editForm.cognome}
+                                        onChange={(e) =>
+                                          setEditForm((f) => ({ ...f, cognome: e.target.value }))
+                                        }
+                                      />
+                                    </label>
+                                    <label className="profilo-field">
+                                      <span className="profilo-label">Email personale</span>
+                                      <input
+                                        className="profilo-input"
+                                        type="email"
+                                        value={editForm.email_personale}
+                                        onChange={(e) =>
+                                          setEditForm((f) => ({ ...f, email_personale: e.target.value }))
+                                        }
+                                      />
+                                    </label>
+                                    <label className="profilo-field">
+                                      <span className="profilo-label">Telefono</span>
+                                      <input
+                                        className="profilo-input"
+                                        value={editForm.telefono}
+                                        onChange={(e) =>
+                                          setEditForm((f) => ({ ...f, telefono: e.target.value }))
+                                        }
+                                      />
+                                    </label>
+                                    <label className="profilo-field">
+                                      <span className="profilo-label">Indirizzo</span>
+                                      <input
+                                        className="profilo-input"
+                                        value={editForm.indirizzo}
+                                        onChange={(e) =>
+                                          setEditForm((f) => ({ ...f, indirizzo: e.target.value }))
+                                        }
+                                      />
+                                    </label>
+                                    <label className="profilo-field">
+                                      <span className="profilo-label">Connessione Drive</span>
+                                      <input
+                                        className="profilo-input"
+                                        value={editForm.drive_connection}
+                                        onChange={(e) =>
+                                          setEditForm((f) => ({ ...f, drive_connection: e.target.value }))
+                                        }
+                                      />
+                                    </label>
+                                    <button
+                                      className="profilo-save"
+                                      disabled={busy === kMod || !editForm.nome.trim()}
+                                      onClick={() => void salvaModificaCliente(c.cliente_id)}
+                                    >
+                                      {busy === kMod ? '…' : 'Salva modifiche'}
+                                    </button>
+                                    <button
+                                      className="etl-btn"
+                                      onClick={() => setModificaAperto(null)}
+                                    >
+                                      Annulla
                                     </button>
                                   </div>
                                 </td>

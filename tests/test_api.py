@@ -171,3 +171,110 @@ def test_fonti_drive_connection_assente(client, monkeypatch, main):
     r = _get_fonti(client, monkeypatch, main, "cli-nodrive", None)
     assert r.status_code == 200
     assert r.json()["drive_connection"] is None
+
+
+# --- /api/admin/clienti/modifica: anagrafica cliente modificabile dall'admin ---
+def _admin_header():
+    return {"X-Forwarded-Preferred-Username": "admin@test"}
+
+
+def _riga_cliente(**extra):
+    riga = {
+        "cliente_id": "cli-1",
+        "nome": "Vecchio Nome",
+        "nome_persona": None,
+        "cognome": None,
+        "email_personale": None,
+        "telefono": None,
+        "indirizzo": None,
+        "drive_connection": "vecchia_conn",
+    }
+    riga.update(extra)
+    return riga
+
+
+def test_admin_modifica_cliente_ok(client, monkeypatch, main):
+    calls: list[str] = []
+
+    def run_query(sql):
+        # l'audit asincrono scrive su audit_log con la stessa run_query:
+        # non deve inquinare il conteggio SELECT/UPDATE del test
+        if "audit_log" not in sql:
+            calls.append(sql)
+        return [_riga_cliente(nome_persona="Maria")]
+
+    monkeypatch.setattr(main, "_ADMIN_IDENTITIES", {"admin@test"})
+    monkeypatch.setattr(main, "run_query", run_query)
+    r = client.post(
+        "/api/admin/clienti/modifica",
+        headers=_admin_header(),
+        json={
+            "cliente_id": "cli-1",
+            "nome": "Nuovo Nome",
+            "nome_persona": "Maria",
+            "cognome": "D'Angelo",
+            "email_personale": "maria@example.com",
+            "telefono": "",
+            "indirizzo": "",
+            "drive_connection": "",
+        },
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert body["ok"] is True
+    # campi cambiati rispetto alla riga attuale (mock)
+    assert set(body["campi"]) == {
+        "nome", "cognome", "email_personale", "drive_connection"
+    }
+    assert len(calls) == 2  # SELECT + UPDATE
+    update = calls[1]
+    assert "UPDATE" in update
+    assert "'Nuovo Nome'" in update
+    # apostrofo italiano raddoppiato da _esc_sql
+    assert "'D''Angelo'" in update
+    # i campi vuoti azzerano il valore (NULL)
+    assert "drive_connection = NULL" in update
+    assert "telefono = NULL" in update
+
+
+def test_admin_modifica_cliente_404(client, monkeypatch, main):
+    monkeypatch.setattr(main, "_ADMIN_IDENTITIES", {"admin@test"})
+    monkeypatch.setattr(main, "run_query", lambda sql: [])
+    r = client.post(
+        "/api/admin/clienti/modifica",
+        headers=_admin_header(),
+        json={"cliente_id": "inesistente", "nome": "X"},
+    )
+    assert r.status_code == 404
+
+
+def test_admin_modifica_cliente_email_non_valida(client, monkeypatch, main):
+    monkeypatch.setattr(main, "_ADMIN_IDENTITIES", {"admin@test"})
+    monkeypatch.setattr(main, "run_query", lambda sql: [_riga_cliente()])
+    r = client.post(
+        "/api/admin/clienti/modifica",
+        headers=_admin_header(),
+        json={"cliente_id": "cli-1", "nome": "X", "email_personale": "non-email"},
+    )
+    assert r.status_code == 400
+
+
+def test_admin_modifica_cliente_nome_mancante(client, monkeypatch, main):
+    monkeypatch.setattr(main, "_ADMIN_IDENTITIES", {"admin@test"})
+    r = client.post(
+        "/api/admin/clienti/modifica",
+        headers=_admin_header(),
+        json={"cliente_id": "cli-1", "nome": "  "},
+    )
+    assert r.status_code == 400
+
+
+def test_admin_modifica_cliente_riservata_admin(client, monkeypatch, main):
+    # senza header admin: _request_user() → "anonimo", non in _ADMIN_IDENTITIES
+    monkeypatch.setattr(main, "_ADMIN_IDENTITIES", {"admin@test"})
+    monkeypatch.setattr(main, "run_query", lambda sql: [_riga_cliente()])
+    r = client.post(
+        "/api/admin/clienti/modifica",
+        json={"cliente_id": "cli-1", "nome": "X"},
+    )
+    assert r.status_code == 403

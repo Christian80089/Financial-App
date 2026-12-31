@@ -2646,6 +2646,8 @@ def admin_utenti(request: Request):
     try:
         clienti = run_query(
             f"SELECT c.cliente_id, c.nome, c.stato, "
+            f"c.uc_catalog, c.drive_connection, c.nome_persona, c.cognome, "
+            f"c.email_personale, c.telefono, c.indirizzo, "
             f"ab.abbonamento_id, ab.piano_id, ab.valido_dal, ab.valido_al, "
             f"ab.stato_abb, ab.abbonamento_attivo "
             f"FROM {CONFIG_SCHEMA}.clienti c "
@@ -3617,6 +3619,80 @@ def admin_clienti_stato(request: Request, payload: dict[str, Any]):
     _audit(admin, "cliente_stato", cliente_id,
            dettaglio=f"stato={stato}", ip=_client_ip(request))
     return {"ok": True, "cliente_id": cliente_id, "stato": stato}
+
+
+@app.post("/api/admin/clienti/modifica")
+def admin_modifica_cliente(request: Request, payload: dict[str, Any]):
+    """Modifica i dati di un cliente esistente: nome visualizzato, anagrafica
+    di contatto (persona, cognome, email, telefono, indirizzo) e connessione
+    Google Drive. cliente_id e uc_catalog NON sono modificabili (il catalogo
+    contiene i dati del cliente); lo stato del cliente e l'abbonamento hanno
+    endpoint dedicati. Un campo anagrafico lasciato vuoto azzera il valore
+    (NULL): il form della UI invia sempre tutti i campi."""
+    admin = _require_admin(request)
+    cliente_id = str(payload.get("cliente_id") or "").strip()
+    if not cliente_id:
+        raise HTTPException(status_code=400, detail="cliente_id mancante")
+    nome = str(payload.get("nome") or "").strip()
+    if not nome:
+        raise HTTPException(status_code=400, detail="nome cliente mancante")
+    campi = {
+        "nome_persona": str(payload.get("nome_persona") or "").strip(),
+        "cognome": str(payload.get("cognome") or "").strip(),
+        "email_personale": str(payload.get("email_personale") or "").strip(),
+        "telefono": str(payload.get("telefono") or "").strip(),
+        "indirizzo": str(payload.get("indirizzo") or "").strip(),
+    }
+    if campi["email_personale"] and "@" not in campi["email_personale"]:
+        raise HTTPException(status_code=400, detail="email_personale non valida")
+    drive_connection = str(payload.get("drive_connection") or "").strip()
+
+    def _lit(v: str) -> str:
+        return "NULL" if not v else f"'{_esc_sql(v)}'"
+
+    try:
+        righe = run_query(
+            f"SELECT cliente_id, nome, nome_persona, cognome, email_personale, "
+            f"telefono, indirizzo, drive_connection "
+            f"FROM {CONFIG_SCHEMA}.clienti "
+            f"WHERE cliente_id = '{_esc_sql(cliente_id)}'"
+        )
+        if not righe:
+            raise HTTPException(
+                status_code=404, detail=f"cliente non trovato: {cliente_id}"
+            )
+        attuali = {
+            k: str(righe[0].get(k) or "").strip()
+            for k in ("nome", "drive_connection", *campi)
+        }
+        valori = {"nome": nome, "drive_connection": drive_connection, **campi}
+        cambiati = sorted(k for k, v in valori.items() if v != attuali[k])
+        run_query(
+            f"UPDATE {CONFIG_SCHEMA}.clienti SET "
+            f"nome = {_lit(valori['nome'])}, "
+            f"nome_persona = {_lit(valori['nome_persona'])}, "
+            f"cognome = {_lit(valori['cognome'])}, "
+            f"email_personale = {_lit(valori['email_personale'])}, "
+            f"telefono = {_lit(valori['telefono'])}, "
+            f"indirizzo = {_lit(valori['indirizzo'])}, "
+            f"drive_connection = {_lit(valori['drive_connection'])}, "
+            f"aggiornato_at = current_timestamp(), aggiornato_da = '{_esc_sql(admin)}' "
+            f"WHERE cliente_id = '{_esc_sql(cliente_id)}'"
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise _internal_error("Errore aggiornamento cliente", exc)
+    _cliente_cache.pop(cliente_id, None)
+    _api_cache_invalidate(cliente_id, "fonti")
+    logger.info(
+        "Cliente '%s' modificato dall'admin '%s' (campi: %s)",
+        cliente_id, admin, ", ".join(cambiati) or "nessuno",
+    )
+    _audit(admin, "cliente_modificato", cliente_id,
+           dettaglio=f"campi={', '.join(cambiati) or 'nessuno'}",
+           ip=_client_ip(request))
+    return {"ok": True, "cliente_id": cliente_id, "campi": cambiati}
 
 
 # --- Impersonazione admin (accesso assistito, "login as user") ---
