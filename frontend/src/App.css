@@ -3409,3 +3409,12 @@ select:focus-visible {
 .etl-bg-toast-done {
   cursor: default;
 }
+
+/* Segnaposto della sidebar durante il PRIMO caricamento: /api/fonti non ha
+   ancora risposto e non c'è cache in localStorage — meglio un elemento spento
+   che il lampo di tutte le fonti (la lista reale esce già filtrata). */
+.nav-loading {
+  opacity: 0.55;
+  cursor: default;
+  pointer-events: none;
+}

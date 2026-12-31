@@ -67,7 +67,11 @@ const navMetaOf = (t: Tipo): { icona: string; navLabel: string; titolo: string }
     ? CONFIG[t as keyof typeof CONFIG]
     : NAV_EXTRA[t as 'stipendio' | 'estratti_conto'] ?? null
 
-// Fallback se /api/fonti non risponde: tutte le fonti con dashboard dedicata.
+// Fallback se /api/fonti NON risponde (errore) e non c'è una lista nota in
+// localStorage: tutte le fonti con dashboard dedicata, con banner di avviso.
+// NON è lo stato iniziale: durante il primo caricamento la sidebar mostra un
+// segnaposto finché la lista reale non arriva — niente lampo di tutte le
+// fonti, visto che get_fonti filtra anche le fonti senza dati.
 const DEFAULT_NAV: Tipo[] = [
   'luce', 'gas', 'acqua', 'tari', 'condominio', 'aci',
   'internet', 'assicurazioni',
@@ -77,7 +81,10 @@ const DEFAULT_NAV: Tipo[] = [
 // Fonti della sidebar persistenti tra i reload (localStorage, anche tra tab
 // e sessioni del browser): il primo render ha già la navigazione corretta del
 // cliente e /api/fonti la riconferma/aggiorna in background — niente lampo del
-// fallback DEFAULT_NAV nemmeno al primo tab nuovo.
+// fallback DEFAULT_NAV nemmeno al primo tab nuovo. Alla PRIMA visita (nessuna
+// cache) la sidebar resta vuota con un segnaposto finché /api/fonti risponde:
+// la lista reale esclude le fonti disattivate e quelle senza dati, e mostrarle
+// tutte in attesa sarebbe esattamente il lampo da evitare.
 const NAV_FONTI_KEY = 'nav_fonti'
 
 function readNavFontiCache(): Tipo[] | null {
@@ -130,12 +137,16 @@ function prewarmPage(qc: QueryClient, t: Tipo) {
 
 function App() {
   const queryClient = useQueryClient()
-  // Voci della sidebar: solo le fonti attive del cliente (config nel volume
-  // config/clienti, lo stesso JSON dei notebook del framework ETL).
-  const [navFonti, setNavFonti] = useState<Tipo[]>(() => readNavFontiCache() ?? DEFAULT_NAV)
+  // Voci della sidebar: solo le fonti attive CON DATI del cliente (get_fonti
+  // nasconde anche le tabelle vuote; config nel volume config/clienti, lo
+  // stesso JSON dei notebook del framework ETL). Alla prima visita, prima
+  // della risposta di /api/fonti, la lista è VUOTA con un segnaposto in nav:
+  // mostrare tutte le fonti in attesa è il lampo segnalato dall'utente. Con
+  // una cache nota (localStorage) la navigazione parte subito corretta.
+  const [navFonti, setNavFonti] = useState<Tipo[]>(() => readNavFontiCache() ?? [])
   // True se /api/fonti non risponde E non c'è una lista nota in localStorage:
-  // la navigazione resta quella predefinita (tutte le fonti con dashboard) e
-  // va segnalato all'utente.
+  // la navigazione passa al fallback predefinito (tutte le fonti con dashboard)
+  // e va segnalato all'utente.
   const [fontiFallback, setFontiFallback] = useState(false)
   const [fontiOpen, setFontiOpen] = useState(false)
 
@@ -157,8 +168,13 @@ function App() {
   }, [fontiQ.data])
   useEffect(() => {
     // Con una lista già nota (localStorage) la navigazione resta valida:
-    // il banner avvisa solo chi non ha mai ricevuto il config del cliente.
-    if (fontiQ.isError && !readNavFontiCache()) setFontiFallback(true)
+    // banner e fallback nav riguardano solo chi non ha mai ricevuto il config
+    // del cliente. DEFAULT_NAV entra in gioco SOLO qui (errore senza cache),
+    // mai come stato iniziale del caricamento.
+    if (fontiQ.isError && !readNavFontiCache()) {
+      setFontiFallback(true)
+      setNavFonti(DEFAULT_NAV)
+    }
   }, [fontiQ.isError])
   const [tipo, setTipo] = useState<Tipo>('overview')
   // Remonta la dashboard attiva dopo un run ETL con nuovi dati (refresh
@@ -350,6 +366,12 @@ function App() {
             <span className="nav-icon">📈</span>
             <span className="nav-label">Overview</span>
           </button>
+          {navFonti.length === 0 && fontiQ.isPending && (
+            <div className="nav-item nav-loading" title="Caricamento delle fonti del cliente…">
+              <span className="nav-icon">⏳</span>
+              <span className="nav-label">Caricamento…</span>
+            </div>
+          )}
           {navFonti.map((t) => navMetaOf(t) && (
             <button
               key={t}
