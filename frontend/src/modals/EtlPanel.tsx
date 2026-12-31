@@ -79,7 +79,6 @@ export function EtlPanel({
     avvioInVoloRef.current = true
     setAvviando(true)
     setAvvio(null)
-    setAutoMsg(null)
     let runId = 0
     try {
       const r = await fetch('/api/etl/runs', {
