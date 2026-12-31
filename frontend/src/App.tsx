@@ -5,6 +5,8 @@ import { OfflineBanner } from './components/QueryState'
 import { ExportPanel } from './modals/ExportPanel'
 import { EtlPanel } from './modals/EtlPanel'
 import { FontiPanel } from './modals/FontiPanel'
+import * as etlMonitor from './lib/etlMonitor'
+import type { EtlRunState } from './lib/etlMonitor'
 import { RevisionPanel } from './modals/RevisionPanel'
 import {
   prefetchDati,
@@ -162,6 +164,33 @@ function App() {
   // Remonta la dashboard attiva dopo un run ETL con nuovi dati (refresh
   // automatico: la cache backend è già invalidata per le fonti toccate)
   const [refreshTick, setRefreshTick] = useState(0)
+  // Run ETL seguito in BACKGROUND dal monitor globale (lib/etlMonitor): resta
+  // attivo anche con la modale Elaborazione chiusa — l'utente continua a usare
+  // l'app mentre il job gira e il badge in basso a destra avvisa dell'esito.
+  const [bgRun, setBgRun] = useState<EtlRunState | null>(() => etlMonitor.getRun())
+  useEffect(() => etlMonitor.subscribe(setBgRun), [])
+  // Dopo un reload della pagina riprende il monitoraggio se un run era attivo.
+  useEffect(() => {
+    etlMonitor.resume()
+  }, [])
+  // Run CONCLUSO: aggiorna la pagina corrente SOLO se il run ha caricato nuovi
+  // dati per essa (new_data = confronto pre/post-run sulle raw, calcolato dal
+  // backend; la sua cache è già invalidata per le fonti toccate, quindi
+  // rimontare basta, senza consumare la quota dei refresh manuali). Il badge
+  // dell'esito resta 25 secondi e poi si pulisce.
+  useEffect(() => {
+    if (!bgRun || bgRun.running) return
+    const nuove = bgRun.new_data ?? []
+    if (
+      bgRun.state === 'SUCCESS' &&
+      nuove.length > 0 &&
+      (tipo === 'overview' || nuove.includes(tipo))
+    ) {
+      setRefreshTick((t) => t + 1)
+    }
+    const t = window.setTimeout(() => etlMonitor.clearRun(), 25000)
+    return () => window.clearTimeout(t)
+  }, [bgRun, tipo])
   const [etlOpen, setEtlOpen] = useState(false)
   const [revOpen, setRevOpen] = useState(false)
   const [exportOpen, setExportOpen] = useState(false)
@@ -523,6 +552,26 @@ function App() {
           </Suspense>
         )}
       </main>
+      {bgRun && (
+        <button
+          type="button"
+          className={`etl-bg-toast${bgRun.running ? '' : ' etl-bg-toast-done'}`}
+          onClick={() => {
+            if (bgRun.running) setEtlOpen(true)
+          }}
+          title={
+            bgRun.running
+              ? 'Elaborazione in corso in background: clicca per i dettagli'
+              : 'Elaborazione conclusa'
+          }
+        >
+          {bgRun.running
+            ? `⚙️ Elaborazione in corso… ${bgRun.progress}%`
+            : bgRun.state === 'SUCCESS'
+              ? `✅ Elaborazione completata${(bgRun.new_data ?? []).length ? '' : ' — nessun nuovo dato'}`
+              : `❌ Elaborazione terminata (${bgRun.state})`}
+        </button>
+      )}
       {exportOpen && (
         <ExportPanel onClose={() => setExportOpen(false)} fontiDisponibili={navFonti} />
       )}
@@ -530,8 +579,6 @@ function App() {
         <EtlPanel
           onClose={() => setEtlOpen(false)}
           fontiDisponibili={navFonti}
-          tipo={tipo}
-          onRefresh={() => setRefreshTick((t) => t + 1)}
           driveAttivo={!!fontiStato?.drive_connection}
         />
       )}

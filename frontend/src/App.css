@@ -3380,3 +3380,32 @@ select:focus-visible {
 .bollette-table tr.budget-riga-click:hover {
   background: #eef2ff;
 }
+
+/* --- Elaborazione ETL in background: badge fisso visibile su ogni pagina ---
+   Mostra che un run è in corso (o appena concluso) anche con la modale
+   Elaborazione chiusa; cliccabile solo mentre il run gira (riapre la modale
+   con l'avanzamento). Sotto le modali (etl-overlay = 100). */
+.etl-bg-toast {
+  position: fixed;
+  bottom: 18px;
+  right: 18px;
+  z-index: 90;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: min(420px, 88vw);
+  padding: 10px 16px;
+  border: 1px solid rgba(226, 232, 240, 0.9);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.98);
+  color: #111827;
+  font-size: 0.86rem;
+  font-weight: 600;
+  box-shadow: 0 12px 30px rgba(15, 23, 42, 0.25);
+  cursor: pointer;
+  animation: fade-in 0.2s ease;
+}
+
+.etl-bg-toast-done {
+  cursor: default;
+}
